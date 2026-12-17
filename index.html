@@ -740,102 +740,124 @@
         lucide.createIcons();
 
         // ==========================================
-        // 5. Gemini API 通信（自動リトライ＆多段階モデルフォールバック強化版）
+        // PWA（スマホのホーム画面追加・全画面アプリ化）動的セットアップ
         // ==========================================
-        const RETRYABLE_HTTP_STATUSES = [429, 500, 502, 503, 504];
+        (function setupPWA() {
+            try {
+                // 候補A（まるっこちび九官鳥）アイコン（512x512）をCanvasで描画してPNG DataURL化（iOS Safari対応）
+                const iconCanvas = document.createElement('canvas');
+                iconCanvas.width = 512;
+                iconCanvas.height = 512;
+                const ctx = iconCanvas.getContext('2d');
 
-        function notifyApiRetryStatus(message) {
-            const detailEl = document.getElementById('progress-detail');
-            if (detailEl && (isTranscribing || isRecheckingSpeakers)) {
-                detailEl.textContent = message;
-            }
-            const minutesBadge = document.getElementById('minutes-status-badge');
-            if (minutesBadge && isGeneratingMinutes) {
-                minutesBadge.textContent = message;
-            }
-        }
+                // 背景グラデーション
+                const grad = ctx.createLinearGradient(0, 0, 512, 512);
+                grad.addColorStop(0, '#0F172A');
+                grad.addColorStop(1, '#1E1B4B');
+                ctx.fillStyle = grad;
+                ctx.fillRect(0, 0, 512, 512);
 
-        async function waitWithCountdown(ms, modelName, retryNum, maxRetries) {
-            const totalSeconds = Math.ceil(ms / 1000);
-            for (let sec = totalSeconds; sec > 0; sec--) {
-                notifyApiRetryStatus(`サーバー混雑のため ${sec}秒後に自動再試行します（${modelName} / リトライ ${retryNum}/${maxRetries}）…`);
-                await new Promise(r => setTimeout(r, 1000));
-            }
-        }
+                // 候補A：まるっこちび九官鳥の描画
+                ctx.save();
+                ctx.translate(48, 48);
+                ctx.scale(6.5, 6.5);
 
-        async function callGeminiWithRetry(payload) {
-            const userApiKey = getSavedApiKey();
-            const isPreviewEnv = window.location.protocol === 'blob:' || window.location.hostname.includes('scf.usercontent.goog') || window.location.hostname === 'localhost';
+                // 体
+                ctx.fillStyle = '#1E293B';
+                ctx.strokeStyle = '#F8FAFC';
+                ctx.lineWidth = 2.4;
+                ctx.lineJoin = 'round';
+                ctx.beginPath();
+                ctx.moveTo(16, 44);
+                ctx.bezierCurveTo(16, 28, 24, 16, 36, 16);
+                ctx.bezierCurveTo(44, 16, 49, 22, 49, 31);
+                ctx.bezierCurveTo(49, 41, 41, 48, 28, 48);
+                ctx.lineTo(14, 48);
+                ctx.closePath();
+                ctx.fill();
+                ctx.stroke();
 
-            if (!userApiKey && !isPreviewEnv) {
-                apiModal.classList.remove('hidden');
-                throw new Error("APIキーが未設定です。右上の「APIキー設定」からキーを入力してください。");
-            }
+                // 白い翼の模様
+                ctx.fillStyle = '#F8FAFC';
+                ctx.beginPath();
+                ctx.moveTo(24, 35);
+                ctx.quadraticCurveTo(29, 33, 34, 34);
+                ctx.quadraticCurveTo(36, 35.5, 36, 37);
+                ctx.quadraticCurveTo(33, 39, 27, 39);
+                ctx.quadraticCurveTo(25, 37, 24, 35);
+                ctx.fill();
 
-            // 優先モデルリスト（混雑時や利用不可時は自動で次のモデルへフォールバック）
-            const modelsToTry = userApiKey
-                ? ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash-lite']
-                : ['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash-lite'];
+                // くちばし
+                ctx.fillStyle = '#F59E0B';
+                ctx.strokeStyle = '#FBBF24';
+                ctx.lineWidth = 1.2;
+                ctx.beginPath();
+                ctx.moveTo(48, 24);
+                ctx.lineTo(57, 26.5);
+                ctx.lineTo(48, 30);
+                ctx.closePath();
+                ctx.fill();
+                ctx.stroke();
 
-            const retryDelays = [3000, 6000, 12000]; // 3秒 → 6秒 → 12秒（各モデル最大3回リトライ）
-            let lastError = null;
+                // 黄色い肉垂
+                ctx.strokeStyle = '#F59E0B';
+                ctx.lineWidth = 2.8;
+                ctx.lineCap = 'round';
+                ctx.beginPath();
+                ctx.moveTo(37, 21.5);
+                ctx.quadraticCurveTo(39, 20.5, 41, 23.5);
+                ctx.stroke();
 
-            for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
-                const modelName = modelsToTry[mIdx];
-                const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${userApiKey}`;
+                // パッチリおめめ
+                ctx.fillStyle = '#FFFFFF';
+                ctx.beginPath();
+                ctx.arc(42, 25.5, 3.4, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#0F172A';
+                ctx.beginPath();
+                ctx.arc(42.8, 25.5, 1.8, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.fillStyle = '#FFFFFF';
+                ctx.beginPath();
+                ctx.arc(43.5, 24.6, 0.85, 0, Math.PI * 2);
+                ctx.fill();
 
-                if (mIdx > 0) {
-                    notifyApiRetryStatus(`混雑のため代替モデル（${modelName}）へ自動切替して続行中…`);
-                }
+                // ほっぺ
+                ctx.fillStyle = 'rgba(251, 113, 133, 0.85)';
+                ctx.beginPath();
+                ctx.ellipse(41, 30.5, 2.4, 1.4, 0, 0, Math.PI * 2);
+                ctx.fill();
 
-                for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
-                    try {
-                        const response = await fetch(apiUrl, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(payload)
-                        });
+                // ちょこんとした足
+                ctx.strokeStyle = '#F59E0B';
+                ctx.lineWidth = 2.2;
+                ctx.beginPath();
+                ctx.moveTo(28, 48); ctx.lineTo(28, 53);
+                ctx.moveTo(25, 53); ctx.lineTo(31, 53);
+                ctx.moveTo(36, 48); ctx.lineTo(36, 53);
+                ctx.moveTo(33, 53); ctx.lineTo(39, 53);
+                ctx.stroke();
 
-                        if (!response.ok) {
-                            const errText = await response.text();
-                            const status = response.status;
+                ctx.restore();
 
-                            // 503 / 429 / 500 / 502 / 504 は一時的な混雑・障害のため自動リトライ対象
-                            if (RETRYABLE_HTTP_STATUSES.includes(status)) {
-                                lastError = new Error(`HTTP ${status}: ${errText}`);
-                                if (attempt < retryDelays.length) {
-                                    await waitWithCountdown(retryDelays[attempt], modelName, attempt + 1, retryDelays.length);
-                                    continue;
-                                }
-                                // このモデルのリトライ上限に到達 → 次の代替モデルへ
-                                break;
-                            }
+                const iconDataUrl = iconCanvas.toDataURL('image/png');
+                const appleIcon = document.getElementById('pwa-apple-icon');
+                if (appleIcon) appleIcon.href = iconDataUrl;
 
-                            // 404 / 400 等（モデル非対応・利用不可）は即座に次の代替モデルへ切替
-                            lastError = new Error(`Model ${modelName} error (${status}): ${errText}`);
-                            break;
+                const manifestObj = {
+                    name: 'Myna - 会議・研修 高精度文字起こし',
+                    short_name: 'Myna',
+                    start_url: window.location.href,
+                    display: 'standalone',
+                    background_color: '#0F172A',
+                    theme_color: '#0F172A',
+                    icons: [
+                        {
+                            src: iconDataUrl,
+                            sizes: '512x512',
+                            type: 'image/png',
+                            purpose: 'any maskable'
                         }
-
-                        const data = await response.json();
-                        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-                        if (!text) {
-                            throw new Error("AIからの応答が空でした。");
-                        }
-                        return text.trim();
-                    } catch (err) {
-                        // ネットワークエラー等も自動リトライ対象
-                        lastError = err;
-                        if (attempt < retryDelays.length) {
-                            await waitWithCountdown(retryDelays[attempt], modelName, attempt + 1, retryDelays.length);
-                            continue;
-                        }
-                        // 上限到達 → 次の代替モデルへ
-                        break;
-                    }
-                }
-            }
-            throw lastError || new Error("すべてのAIモデルとの通信に失敗しました。しばらく時間を空けてお試しください。");
-        }
                     ]
                 };
                 const manifestBlob = new Blob([JSON.stringify(manifestObj)], { type: 'application/manifest+json' });
