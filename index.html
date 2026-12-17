@@ -413,6 +413,16 @@
                     <input type="date" id="meeting-date"
                         class="theme-input w-full px-4 py-2.5 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-myna-amber focus:border-myna-amber transition">
                 </div>
+                <!-- 新規追加：参加者名（任意）入力欄（話者識別精度向上用） -->
+                <div class="sm:col-span-3">
+                    <label for="meeting-participants" class="block text-xs font-bold theme-text-secondary mb-1.5 flex items-center space-x-1.5">
+                        <i data-lucide="users" class="w-3.5 h-3.5 text-myna-amber"></i>
+                        <span>参加者名（任意）</span>
+                        <span class="theme-text-muted font-normal">（※入力しておくとAIの話者識別精度が大きく向上します）</span>
+                    </label>
+                    <input type="text" id="meeting-participants" placeholder="例：司会、白石、宮原、三原（カンマや読点区切り）"
+                        class="theme-input w-full px-4 py-2.5 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-myna-amber focus:border-myna-amber transition">
+                </div>
             </div>
         </section>
 
@@ -553,20 +563,28 @@
                     <div id="progress-bar" class="bg-gradient-to-r from-amber-400 to-orange-500 h-2 rounded-full transition-all duration-500" style="width: 0%"></div>
                 </div>
                 <p id="progress-detail" class="text-xs theme-text-secondary mt-2">
-                    15分ごとに自動分割し、要約なし・フィラー除去・話者分類で丁寧に文字起こしを行います。
+                    5分ごとに自動分割し、要約なし・フィラー除去・話者分類＋AI話者ラベル自動校正で丁寧に文字起こしを行います。
                 </p>
             </div>
 
             <!-- 話者名の一括置換パネル（文字起こし完了後に表示） -->
-            <div id="speaker-replace-panel" class="hidden theme-subpanel rounded-2xl p-4 border border-amber-500/30">
-                <div class="flex items-center justify-between mb-2">
-                    <div class="flex items-center space-x-1.5">
-                        <i data-lucide="users" class="w-4 h-4 text-myna-amber"></i>
-                        <h3 class="text-xs font-bold theme-text-primary">話者名の一括置換</h3>
+            <div id="speaker-replace-panel" class="hidden theme-subpanel rounded-2xl p-4 border border-amber-500/30 space-y-3">
+                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                        <div class="flex items-center space-x-1.5">
+                            <i data-lucide="users" class="w-4 h-4 text-myna-amber"></i>
+                            <h3 class="text-xs font-bold theme-text-primary">話者名の一括置換</h3>
+                        </div>
+                        <p class="text-[11px] theme-text-secondary mt-0.5">検出された話者名を実際の先生のお名前などに一括変換できます</p>
                     </div>
-                    <span class="text-[11px] theme-text-secondary">検出された話者名を実際の先生のお名前などに一括変換できます</span>
+                    <!-- 新規追加：AIで話者ラベルを再校正ボタン -->
+                    <button id="btn-recheck-speakers" type="button" title="会話の文脈や参加者名をもとに、本文を変えずに話者ラベルだけを再校正します"
+                        class="inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-xs font-bold text-amber-400 transition cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                        <i data-lucide="wand-sparkles" class="w-3.5 h-3.5"></i>
+                        <span id="label-recheck-speakers">AIで話者ラベルを再校正</span>
+                    </button>
                 </div>
-                <div id="speaker-replace-list" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 mt-2">
+                <div id="speaker-replace-list" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                     <!-- JSで動的に話者置換フォームを生成 -->
                 </div>
             </div>
@@ -853,6 +871,8 @@
         // ==========================================
         // 状態管理変数（初期化前に参照されないよう先頭に配置）
         // ==========================================
+        const CHUNK_SECONDS = 5 * 60; // 5分（300秒）ごとに自動分割（話者識別精度向上のため）
+
         let mediaRecorder = null;
         let audioChunks = [];
         let isRecording = false;
@@ -867,6 +887,7 @@
         let currentAudioName = "";
         let finalTranscriptText = "";
         let isTranscribing = false;
+        let isRecheckingSpeakers = false;
         let cachedMinutesText = "";
         let cachedMinutesSource = "";
         let cachedMinutesStyle = "";
@@ -978,7 +999,7 @@
         });
 
         // ==========================================
-        // 1.5. 過去の文字起こし履歴管理（音声データ紐づけ保存＆復元対応）
+        // 1.5. 過去の文字起こし履歴管理（音声データ・参加者名紐づけ保存＆復元対応）
         // ==========================================
         const HISTORY_STORAGE_KEY = 'myna_transcript_history_v1';
         const MAX_HISTORY_ITEMS = 20;
@@ -1028,12 +1049,18 @@
             }
         }
 
-        // 文字起こし完了時や話者置換時に履歴へ保存・更新（音声も紐づけて保存）
+        // 参加者名入力欄の値を取得
+        function getParticipantsInputValue() {
+            return (document.getElementById('meeting-participants')?.value || "").trim();
+        }
+
+        // 文字起こし完了時や話者置換・再校正時に履歴へ保存・更新（音声・参加者名も紐づけて保存）
         async function upsertCurrentTranscriptToHistory() {
             if (!finalTranscriptText) return;
             const list = loadHistoryList();
             const info = getResolvedMeetingTitle();
             const rawDate = document.getElementById('meeting-date').value || `${yyyy}-${mm}-${dd}`;
+            const participants = getParticipantsInputValue();
             const nowStr = new Date().toLocaleString('ja-JP', {
                 month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
             });
@@ -1044,6 +1071,7 @@
                     list[idx].title = info.title;
                     list[idx].date = rawDate;
                     list[idx].dateStr = info.dateStr;
+                    list[idx].participants = participants;
                     list[idx].transcript = finalTranscriptText;
                     list[idx].updatedAt = nowStr;
                     if (currentAudioBlob) {
@@ -1078,6 +1106,7 @@
                 title: info.title,
                 date: rawDate,
                 dateStr: info.dateStr,
+                participants,
                 transcript: finalTranscriptText,
                 updatedAt: nowStr,
                 hasAudio,
@@ -1169,6 +1198,7 @@
             currentHistoryId = target.id;
             document.getElementById('meeting-title').value = target.title;
             if (target.date) document.getElementById('meeting-date').value = target.date;
+            document.getElementById('meeting-participants').value = target.participants || "";
 
             finalTranscriptText = normalizeTranscriptSpacing(target.transcript);
             cachedMinutesText = "";
@@ -1198,8 +1228,8 @@
                 100,
                 `履歴から復元：「${target.title}」`,
                 audioRestored
-                    ? '音声データも復元されました。ダウンロード・再文字起こし・話者置換・議事録作成が行えます。'
-                    : '話者名の一括置換や、Word / Markdown / AI要約議事録の作成がそのまま行えます。'
+                    ? '音声データも復元されました。ダウンロード・再文字起こし・話者再校正・議事録作成が行えます。'
+                    : '話者名の一括置換・AI再校正や、Word / Markdown / AI要約議事録の作成がそのまま行えます。'
             );
             setOutputActionsEnabled(true);
             setInlineNewSessionVisible(true);
@@ -1264,8 +1294,8 @@
                 showToast("録音中です。先に録音を停止してから新しいセッションを開始してください。", "error");
                 return;
             }
-            if (isTranscribing) {
-                showToast("文字起こし処理中です。完了までお待ちください。", "error");
+            if (isTranscribing || isRecheckingSpeakers) {
+                showToast("AI処理中です。完了までお待ちください。", "error");
                 return;
             }
 
@@ -1277,6 +1307,7 @@
 
             // 基本情報をリセット
             document.getElementById('meeting-title').value = "";
+            document.getElementById('meeting-participants').value = "";
             const now = new Date();
             document.getElementById('meeting-date').value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
@@ -1292,7 +1323,7 @@
                 'idle',
                 0,
                 '進行状況：待機中（音声を録音または選択してください）',
-                '15分ごとに自動分割し、要約なし・フィラー除去・話者分類で丁寧に文字起こしを行います。'
+                '5分ごとに自動分割し、要約なし・フィラー除去・話者分類＋AI話者ラベル自動校正で丁寧に文字起こしを行います。'
             );
             setOutputActionsEnabled(false);
             setInlineNewSessionVisible(false);
@@ -1599,14 +1630,14 @@
 
             document.getElementById('loaded-audio-name').textContent = fileName;
             const sizeMB = (blob.size / (1024 * 1024)).toFixed(1);
-            document.getElementById('loaded-audio-meta').textContent = `サイズ: ${sizeMB} MB / 15分ごとに自動分割して処理します`;
+            document.getElementById('loaded-audio-meta').textContent = `サイズ: ${sizeMB} MB / 5分ごとに自動分割して処理します`;
 
             player.onloadedmetadata = () => {
                 if (isFinite(player.duration)) {
                     const durStr = formatSeconds(Math.floor(player.duration));
-                    const chunksEst = Math.max(1, Math.ceil(player.duration / 900));
+                    const chunksEst = Math.max(1, Math.ceil(player.duration / CHUNK_SECONDS));
                     document.getElementById('loaded-audio-meta').textContent =
-                        `長さ: ${durStr}（約${chunksEst}パートに自動分割して処理）`;
+                        `長さ: ${durStr}（5分ごと・約${chunksEst}パートに自動分割して処理）`;
                 }
             };
 
@@ -1818,7 +1849,7 @@
         });
 
         // ==========================================
-        // 4. 音声の15分自動分割ロジック（Web Audio API -> WAV変換）
+        // 4. 音声の5分自動分割ロジック（Web Audio API -> WAV変換）
         // ==========================================
         function audioBufferToWavBlob(audioBuffer, startSample, endSample) {
             const numChannels = 1; // 音声認識用にモノラル化して軽量・高速化
@@ -1937,7 +1968,7 @@
         }
 
         // ==========================================
-        // 6. 15分ごと自動分割＆連続文字起こし実行
+        // 6. 5分ごと自動分割＆連続文字起こし ＋ 話者ラベル自動校正パス
         // ==========================================
         // 話者交代時の余分な空行を1行詰める正規化関数
         function normalizeTranscriptSpacing(text) {
@@ -1977,6 +2008,8 @@
             document.getElementById('btn-copy-text').disabled = !enabled;
             document.getElementById('btn-create-minutes-word').disabled = !enabled;
             document.getElementById('btn-create-minutes-md').disabled = !enabled;
+            const recheckBtn = document.getElementById('btn-recheck-speakers');
+            if (recheckBtn) recheckBtn.disabled = !enabled;
 
             const badge = document.getElementById('minutes-status-badge');
             if (enabled) {
@@ -1988,25 +2021,31 @@
             }
         }
 
-        async function transcribeSingleChunk(wavBlob, partIndex, totalParts, previousSpeakersHint) {
+        // 1パート（5分）の文字起こし（強化版プロンプト）
+        async function transcribeSingleChunk(wavBlob, partIndex, totalParts, previousSpeakersHint, participantsHint) {
             const base64Audio = await blobToBase64(wavBlob);
 
             const systemInstruction = `あなたは学校現場の会議・研修の音声を一切の脚色なく忠実に記録する専門の文字起こしAIです。
-以下の7つの厳格なルールを必ずすべて守って文字起こしを行ってください。
+以下の厳格なルールを必ずすべて守って文字起こしを行ってください。
 
 1. 要約・言い換え・文の整理・補足をしない。聞こえた言葉をそのまま書く。
 2. 聞き取れない、自信がない箇所は推測で埋めず、［聞き取り不能］と書く。音声にない発言、相槌、締めの言葉を絶対に作らない。
 3. 言い淀み、言い直し、繰り返し、「えー」「あー」などの純粋なフィラーのみ省略して良い。
 4. 数え上げ・言い直しも省略しない。「下から1,2,3,4行目」などは短縮せずそのまま書く。
-5. 話者が変わるたびに必ず改行し、「話者名：発言」の形式で書く（例：話者A：おはようございます）。
-  - 話者が変わる際は空行（2行改行）を入れず、1行の改行のみで次の「話者名：発言」を続けて書く。
-  - 短い相槌や質問も、別の話者の発言として独立させる。他の話者の発言に混ぜない。
-  - 複数の話者の発言を一つの段落にまとめない。
-6. 会議の内容を判断・評価・補足しない。日付や肩書きなど、音声にない情報を書かない。
+5. 話者識別と改行の厳格ルール：
+  - 話者が変わるたびに空行（2行改行）を入れず、1行の改行のみで「話者名：発言」の形式で書く（例：話者A：おはようございます）。
+  - **同一話者が続けて話している間は、1文ごとに話者ラベルを繰り返さず、1つのまとまり（1段落）として続けて書くこと。**
+  - **質問・問いかけと、それに対する返答（「そうですね」「そうなんです」「はい」「わかりました」など）は、必ず別人の話者ラベルに切り替えること。同じ話者が自問自答しているように見えないよう声質と文脈を丁寧に判別すること。**
+  - 複数の話者の発言を1つの段落に混ぜないこと。
+  - 参加者リストが事前に与えられている場合や、会話内で「〇〇先生お願いします」のように名前が呼ばれた場合は、その名前・人数と整合するよう話者ラベルを割り当てること。
+6. 会議の内容を判断・評価・補足しない。音声にない情報を書かない。
 7. 録音の最初から最後まで、雑談・終了後の会話も含めて全て書く。途中で省略しない。
 ※前置き（「承知いたしました」など）や見出しは一切出力せず、最初の「話者名：発言」から直接出力を開始してください。`;
 
             let userPrompt = `この音声データ（全${totalParts}パート中のパート${partIndex}）を、ルールに従って正確に文字起こししてください。`;
+            if (participantsHint) {
+                userPrompt += `\n【参加者ヒント（事前に登録された参加者）】\n${participantsHint}\n※会話中の呼びかけや声質から判断できる場合は、上記の名前（または「話者A」等の一貫したラベル）で正確に振り分けてください。`;
+            }
             if (previousSpeakersHint) {
                 userPrompt += `\n※前のパートまでに登場した話者ラベル（${previousSpeakersHint}）があれば、声質が同じ人物には同じラベルを引き継いでください。`;
             }
@@ -2037,6 +2076,45 @@
             return await fetchGeminiWithFallback(payload);
         }
 
+        // 文字起こし完了後の「話者ラベル自動校正パス」（本文は1文字も変えず、話者ラベルの矛盾だけを修正）
+        async function proofreadSpeakerLabels(transcriptText, participantsHint) {
+            const systemInstruction = `あなたは会議・研修の文字起こしテキストの「話者ラベル」だけを校正する専門AIです。
+提供された文字起こしテキストを読み、以下の厳格なルールに従って話者ラベルの誤りだけを修正して全文を出力してください。
+
+【絶対に守るルール】
+1. **発言内容の本文（セリフ部分）は1文字も変更・要約・削除・補足しないこと。** 修正してよいのは行頭の「話者名：」ラベルと、同一話者の連続発言をまとめる／別人の問答を分離する境界のみ。
+2. **質問と回答の矛盾を解消すること：** 質問・問いかけ（「〜ですか？」「〜どうですか？」など）と、それに対する返答（「そうですね」「そうなんです」「いえ、〜」「はい、わかりました」など）が同じ話者ラベルになっている箇所を検出し、必ず別人の話者ラベルへ修正すること。
+3. **名前の呼びかけと整合させること：** 「では〇〇先生お願いします」の直後に話し始めた人物は「〇〇先生」にするなど、会話内の呼びかけと話者ラベルを一致させること。
+4. **参加者リストを活用すること：** 参加者ヒントが与えられている場合、その人数・名前に合うよう矛盾のない話者ラベルへ整えること。
+5. 話者が変わる際は空行を入れず、1行改行のみで「話者名：発言」の形式を維持すること。
+6. 前置きや解説（「修正しました」など）は一切出力せず、校正後の文字起こし全文のみを直接出力すること。`;
+
+            let userPrompt = `以下の文字起こしテキストについて、発言本文は一切変えずに、会話の文脈から明らかに誤っている話者ラベルだけを校正してください。`;
+            if (participantsHint) {
+                userPrompt += `\n\n【参加者ヒント】\n${participantsHint}`;
+            }
+            userPrompt += `\n\n【文字起こしテキスト】\n${transcriptText}`;
+
+            const payload = {
+                contents: [
+                    {
+                        role: "user",
+                        parts: [{ text: userPrompt }]
+                    }
+                ],
+                systemInstruction: {
+                    parts: [{ text: systemInstruction }]
+                },
+                generationConfig: {
+                    temperature: 0.1
+                }
+            };
+
+            const corrected = await fetchGeminiWithFallback(payload);
+            return normalizeTranscriptSpacing(corrected);
+        }
+
+        // 「文字起こしを実行する」ボタン
         document.getElementById('btn-start-transcribe').addEventListener('click', async () => {
             if (!currentAudioBlob || isTranscribing) return;
 
@@ -2066,16 +2144,16 @@
             document.getElementById('result-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
 
             try {
-                updateProgressUI('running', 5, '進行状況：音声データを解析・分割しています...', 'ブラウザ内で音声をデコードし、15分ごとのパートに自動分割しています。');
+                updateProgressUI('running', 5, '進行状況：音声データを解析・分割しています...', 'ブラウザ内で音声をデコードし、5分ごとのパートに自動分割しています。');
 
                 const arrayBuffer = await currentAudioBlob.arrayBuffer();
                 const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
                 const audioBuffer = await decodeCtx.decodeAudioData(arrayBuffer);
 
-                const CHUNK_SECONDS = 15 * 60; // 15分（900秒）
                 const totalDuration = audioBuffer.duration;
                 const totalParts = Math.max(1, Math.ceil(totalDuration / CHUNK_SECONDS));
                 const sampleRate = audioBuffer.sampleRate;
+                const participantsHint = getParticipantsInputValue();
 
                 const partTexts = [];
                 let detectedSpeakersSet = new Set();
@@ -2084,17 +2162,17 @@
                     const startSample = Math.floor(i * CHUNK_SECONDS * sampleRate);
                     const endSample = Math.min(audioBuffer.length, Math.floor((i + 1) * CHUNK_SECONDS * sampleRate));
 
-                    const basePercent = Math.round(10 + (i / totalParts) * 85);
+                    const basePercent = Math.round(10 + (i / totalParts) * 80);
                     updateProgressUI(
                         'running',
                         basePercent,
                         `進行状況：AIが文字起こし中（パート ${i + 1} / ${totalParts}）`,
-                        `15分単位で順番に精密書き起こしを行っています。完了したパートから順次表示されます...`
+                        `5分単位で順番に精密書き起こしを行っています。完了したパートから順次表示されます...`
                     );
 
                     const wavBlob = audioBufferToWavBlob(audioBuffer, startSample, endSample);
                     const speakersHint = detectedSpeakersSet.size > 0 ? Array.from(detectedSpeakersSet).join('、') : "";
-                    const chunkResult = await transcribeSingleChunk(wavBlob, i + 1, totalParts, speakersHint);
+                    const chunkResult = await transcribeSingleChunk(wavBlob, i + 1, totalParts, speakersHint, participantsHint);
 
                     partTexts.push(normalizeTranscriptSpacing(chunkResult));
                     finalTranscriptText = normalizeTranscriptSpacing(partTexts.join('\n'));
@@ -2106,17 +2184,38 @@
 
                 await decodeCtx.close();
 
+                // 最終ステップ：話者ラベル自動校正パス（95% -> 100%）
+                updateProgressUI(
+                    'running',
+                    95,
+                    '進行状況：AIが話者ラベルを最終校正しています...',
+                    '発言内容はそのままに、質問と回答の切り替わりや名前の呼びかけから話者ラベルの誤りを自動補正しています。'
+                );
+
+                let proofreadApplied = false;
+                try {
+                    const correctedText = await proofreadSpeakerLabels(finalTranscriptText, participantsHint);
+                    // 安全チェック：極端に短くなったり空になった場合は元のテキストを保持
+                    if (correctedText && correctedText.length >= finalTranscriptText.length * 0.7) {
+                        finalTranscriptText = correctedText;
+                        transcriptOutput.textContent = finalTranscriptText;
+                        proofreadApplied = true;
+                    }
+                } catch (proofErr) {
+                    console.warn('Auto speaker proofread skipped due to error:', proofErr);
+                }
+
                 updateProgressUI(
                     'done',
                     100,
-                    `進行状況：文字起こし完了！（全${totalParts}パート処理済）`,
-                    '必要に応じて「話者名の一括置換」を行い、Word・Markdown・AI要約議事録を保存してください。'
+                    `進行状況：文字起こし完了！（全${totalParts}パート処理${proofreadApplied ? '・話者自動校正済' : '済'}）`,
+                    '必要に応じて「話者名の一括置換」や「AIで話者ラベルを再校正」を行い、Word・Markdown・AI要約議事録を保存してください。'
                 );
 
                 buildSpeakerReplacer(finalTranscriptText);
                 setOutputActionsEnabled(true);
                 await upsertCurrentTranscriptToHistory();
-                showToast("文字起こしが完了し、音声と一緒に履歴へ自動保存しました！", "success");
+                showToast("文字起こしと話者ラベル校正が完了し、音声と一緒に履歴へ自動保存しました！", "success");
 
             } catch (err) {
                 console.error("Transcription failed:", err);
@@ -2131,6 +2230,50 @@
                 isTranscribing = false;
                 btnStart.disabled = false;
                 btnStart.classList.remove('opacity-50', 'cursor-not-allowed');
+            }
+        });
+
+        // 手動「AIで話者ラベルを再校正」ボタン（履歴復元後や参加者名追記後にも利用可能）
+        document.getElementById('btn-recheck-speakers').addEventListener('click', async () => {
+            if (!finalTranscriptText || isTranscribing || isRecheckingSpeakers) return;
+
+            const userApiKey = getSavedApiKey();
+            const isPreviewEnv = window.location.protocol === 'blob:' || window.location.hostname.includes('scf.usercontent.goog') || window.location.hostname === 'localhost';
+            if (!userApiKey && !isPreviewEnv) {
+                apiModal.classList.remove('hidden');
+                showToast("先に右上の「APIキー設定」からGemini APIキーを登録してください。", "error");
+                return;
+            }
+
+            isRecheckingSpeakers = true;
+            const btn = document.getElementById('btn-recheck-speakers');
+            const label = document.getElementById('label-recheck-speakers');
+            btn.disabled = true;
+            label.textContent = "AIが話者ラベルを再校正中...";
+            showToast("会話の文脈と参加者名をもとに話者ラベルを再校正しています...", "info");
+
+            try {
+                const participantsHint = getParticipantsInputValue();
+                const correctedText = await proofreadSpeakerLabels(finalTranscriptText, participantsHint);
+
+                if (correctedText && correctedText.length >= finalTranscriptText.length * 0.7) {
+                    finalTranscriptText = correctedText;
+                    cachedMinutesText = "";
+                    cachedMinutesSource = "";
+                    document.getElementById('transcript-output').textContent = finalTranscriptText;
+                    buildSpeakerReplacer(finalTranscriptText);
+                    await upsertCurrentTranscriptToHistory();
+                    showToast("話者ラベルの再校正が完了し、履歴を更新しました！", "success");
+                } else {
+                    showToast("再校正結果が短すぎたため、元のテキストを保持しました", "error");
+                }
+            } catch (err) {
+                console.error("Speaker recheck error:", err);
+                showToast("話者ラベルの再校正中にエラーが発生しました", "error");
+            } finally {
+                isRecheckingSpeakers = false;
+                btn.disabled = false;
+                label.textContent = "AIで話者ラベルを再校正";
             }
         });
 
