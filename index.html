@@ -18,7 +18,7 @@
     <!-- docx.js for generating real Word (.docx) files in browser -->
     <script src="https://unpkg.com/docx@8.5.0/build/index.umd.js"></script>
     <!-- Lucide Icons -->
-    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
     <script>
         tailwind.config = {
             theme: {
@@ -496,6 +496,11 @@
                             class="px-3 py-2.5 text-xs font-bold theme-text-secondary disabled:opacity-40 disabled:cursor-not-allowed hover:text-red-400 hover:bg-red-500/10 rounded-xl transition cursor-pointer">
                             破棄
                         </button>
+                        <button id="btn-resume-transcribe" type="button"
+                            class="hidden items-center justify-center space-x-1.5 px-4 py-3 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold text-xs sm:text-sm rounded-xl transition-all active:scale-95 cursor-pointer">
+                            <i data-lucide="play" class="w-4 h-4"></i>
+                            <span id="label-resume-transcribe">続きから再開</span>
+                        </button>
                         <button id="btn-start-transcribe" type="button" disabled
                             class="btn-gold-gradient flex-1 sm:flex-initial flex items-center justify-center space-x-2 px-5 py-3 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 font-bold rounded-xl transition-all active:scale-95 cursor-pointer">
                             <i data-lucide="sparkles" class="w-4 h-4"></i>
@@ -577,12 +582,19 @@
                         </div>
                         <p class="text-[11px] theme-text-secondary mt-0.5">検出された話者名を実際の先生のお名前などに一括変換できます</p>
                     </div>
-                    <!-- 新規追加：AIで話者ラベルを再校正ボタン -->
-                    <button id="btn-recheck-speakers" type="button" title="会話の文脈や参加者名をもとに、本文を変えずに話者ラベルだけを再校正します"
-                        class="inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-xs font-bold text-amber-400 transition cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
-                        <i data-lucide="wand-sparkles" class="w-3.5 h-3.5"></i>
-                        <span id="label-recheck-speakers">AIで話者ラベルを再校正</span>
-                    </button>
+                    <!-- 新規追加：AIで話者ラベルを再校正ボタン ＆ 元に戻すボタン -->
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button id="btn-undo-recheck-speakers" type="button" title="直前の再校正を取り消して元の状態に戻します"
+                            class="hidden items-center justify-center space-x-1 px-3 py-1.5 rounded-xl bg-slate-500/15 hover:bg-slate-500/25 border border-slate-400/40 text-xs font-bold theme-text-primary transition cursor-pointer shrink-0">
+                            <i data-lucide="undo-2" class="w-3.5 h-3.5"></i>
+                            <span>元に戻す</span>
+                        </button>
+                        <button id="btn-recheck-speakers" type="button" title="会話の文脈や参加者名をもとに、本文を変えずに話者ラベルだけを再校正します"
+                            class="inline-flex items-center justify-center space-x-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-xs font-bold text-amber-400 transition cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed">
+                            <i data-lucide="wand-sparkles" class="w-3.5 h-3.5"></i>
+                            <span id="label-recheck-speakers">AIで話者ラベルを再校正</span>
+                        </button>
+                    </div>
                 </div>
                 <div id="speaker-replace-list" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                     <!-- JSで動的に話者置換フォームを生成 -->
@@ -902,6 +914,7 @@
 
         let currentAudioBlob = null;
         let currentAudioName = "";
+        let currentAudioObjectUrl = null; // C5: ObjectURL解放漏れ防止用
         let finalTranscriptText = "";
         let finalTranscriptParagraphs = []; // Structured Outputs由来の段落データ [{speaker, text}]
         let isTranscribing = false;
@@ -912,6 +925,8 @@
         let selectedMinutesStyle = "standard";
         let isGeneratingMinutes = false;
         let currentHistoryId = null; // 現在表示中の履歴ID
+        let prevRecheckBackup = null; // B3: 再校正前のバックアップ（元に戻す用）
+        let pendingResumeState = null; // B5: 途中失敗時の再開状態
 
         // ==========================================
         // 0. テーマ切替（九官鳥ダーク / ピュアホワイト・ライト）
@@ -1098,6 +1113,7 @@
                     list[idx].participants = participants;
                     list[idx].transcript = finalTranscriptText;
                     list[idx].paragraphs = finalTranscriptParagraphs;
+                    list[idx].resumeState = pendingResumeState || null;
                     list[idx].updatedAt = nowStr;
                     if (currentAudioBlob) {
                         list[idx].hasAudio = true;
@@ -1134,6 +1150,7 @@
                 participants,
                 transcript: finalTranscriptText,
                 paragraphs: finalTranscriptParagraphs,
+                resumeState: pendingResumeState || null,
                 updatedAt: nowStr,
                 hasAudio,
                 audioName
@@ -1254,14 +1271,22 @@
                 clearCurrentAudioUI();
             }
 
-            buildSpeakerReplacer(finalTranscriptText);
+            pendingResumeState = (target.resumeState && audioRestored) ? target.resumeState : null;
+            updateResumeTranscribeButton(
+                Boolean(pendingResumeState),
+                pendingResumeState ? pendingResumeState.nextPartIdx + 1 : 0,
+                pendingResumeState ? pendingResumeState.totalParts : 0
+            );
+            buildSpeakerReplacer(finalTranscriptParagraphs.length > 0 ? finalTranscriptParagraphs : finalTranscriptText);
             updateProgressUI(
                 'done',
                 100,
                 `履歴から復元：「${target.title}」`,
-                audioRestored
-                    ? '音声データも復元されました。ダウンロード・再文字起こし・話者再校正・議事録作成が行えます。'
-                    : '話者名の一括置換・AI再校正や、Word / Markdown / AI要約議事録の作成がそのまま行えます。'
+                pendingResumeState
+                    ? `未完了のパート（${pendingResumeState.nextPartIdx + 1}/${pendingResumeState.totalParts}〜）があります。「続きから再開」ボタンで再開できます。`
+                    : (audioRestored
+                        ? '音声データも復元されました。ダウンロード・再文字起こし・話者再校正・議事録作成が行えます。'
+                        : '話者名の一括置換・AI再校正や、Word / Markdown / AI要約議事録の作成がそのまま行えます。')
             );
             setOutputActionsEnabled(true);
             setInlineNewSessionVisible(true);
@@ -1332,6 +1357,11 @@
             }
 
             currentHistoryId = null;
+            pendingResumeState = null;
+            prevRecheckBackup = null;
+            updateResumeTranscribeButton(false);
+            const undoRecheckBtn = document.getElementById('btn-undo-recheck-speakers');
+            if (undoRecheckBtn) { undoRecheckBtn.classList.add('hidden'); undoRecheckBtn.classList.remove('inline-flex'); }
             finalTranscriptText = "";
             finalTranscriptParagraphs = [];
             cachedMinutesText = "";
@@ -1533,7 +1563,7 @@
                         if (e.data.size > 0) audioChunks.push(e.data);
                     };
 
-                    // 録音中は10秒ごとにブラウザ（IndexedDB）へ自動バックアップ保存
+                    // C2: 録音中は30秒ごとにブラウザ（IndexedDB）へ自動バックアップ保存（長時間録音時の書き込み負荷を軽減）
                     const autoSaveInterval = setInterval(async () => {
                         if (!isRecording || audioChunks.length === 0) return;
                         try {
@@ -1545,7 +1575,7 @@
                         } catch (e) {
                             console.warn('Auto-save during recording failed:', e);
                         }
-                    }, 10000);
+                    }, 30000);
 
                     mediaRecorder.onstop = () => {
                         clearInterval(autoSaveInterval);
@@ -1553,6 +1583,10 @@
                         const blob = new Blob(audioChunks, { type: mimeType });
                         const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
                         const info = getResolvedMeetingTitle();
+                        // C3: 録音停止で新しい音声ができた際も、元の履歴を上書きしないよう紐づけを解除
+                        currentHistoryId = null;
+                        pendingResumeState = null;
+                        updateResumeTranscribeButton(false);
                         setAudioReady(blob, `${info.fileNameBase}.${ext}`);
                         stream.getTracks().forEach(track => track.stop());
                     };
@@ -1648,6 +1682,10 @@
                 showToast("録音中はファイルを読み込めません。", "error");
                 return;
             }
+            // C3: 履歴を開いた後に別音声を読み込んだ際、元の履歴を上書きしないよう紐づけを解除
+            currentHistoryId = null;
+            pendingResumeState = null;
+            updateResumeTranscribeButton(false);
             setAudioReady(file, file.name);
             showToast(`「${file.name}」を読み込みました`, "success");
         }
@@ -1656,7 +1694,13 @@
             currentAudioBlob = blob;
             currentAudioName = fileName;
 
+            // C5: 前のObjectURLが残っていれば解放する
+            if (currentAudioObjectUrl) {
+                URL.revokeObjectURL(currentAudioObjectUrl);
+                currentAudioObjectUrl = null;
+            }
             const url = URL.createObjectURL(blob);
+            currentAudioObjectUrl = url;
             const player = document.getElementById('audio-preview-player');
             player.src = url;
             player.classList.remove('hidden');
@@ -1709,6 +1753,11 @@
             recordingTimer.textContent = "00:00:00";
             recordingHint.textContent = "ボタンを押すとすぐに録音が始まります";
 
+            // C5: 破棄時にもObjectURLを解放する
+            if (currentAudioObjectUrl) {
+                URL.revokeObjectURL(currentAudioObjectUrl);
+                currentAudioObjectUrl = null;
+            }
             const player = document.getElementById('audio-preview-player');
             player.pause();
             player.src = "";
@@ -1870,6 +1919,10 @@
                     showToast("一時保存された音声が見つかりませんでした", "error");
                     return;
                 }
+                // C3: 一時保存音声を呼び出した際も、元の履歴を上書きしないよう紐づけを解除
+                currentHistoryId = null;
+                pendingResumeState = null;
+                updateResumeTranscribeButton(false);
                 setAudioReady(saved.blob, saved.fileName, true);
                 showToast(`自動保存されていた「${saved.fileName}」を復元しました`, "success");
             } catch (err) {
@@ -2083,6 +2136,12 @@
                             const errText = await response.text();
                             const status = response.status;
 
+                            // A4: 送信サイズ超過（HTTP 413 やサイズ超過系の 400）はモデルを切り替えずにすぐ停止
+                            const isSizeError = status === 413 || (status === 400 && /too large|exceed|size limit|payload size|request payload/i.test(errText));
+                            if (isSizeError) {
+                                throw new Error(`音声が大きすぎます。送信サイズの上限を超えたため処理を停止しました (HTTP ${status})`);
+                            }
+
                             // 404（モデル非存在）や 400（APIキー不正以外）/ 1日上限は即座に次モデルへ
                             if (status === 404 || (status === 400 && !/api key/i.test(errText))) {
                                 lastError = new Error(`Model ${modelName} unavailable (${status}): ${errText}`);
@@ -2181,7 +2240,7 @@
                         break;
                     } catch (err) {
                         lastError = err;
-                        if (/APIキーが無効/.test(err.message)) throw err;
+                        if (/APIキーが無効|音声が大きすぎます/.test(err.message)) throw err;
                         if (attempt < retryWaitSecs.length) {
                             await waitWithCountdown(
                                 retryWaitSecs[attempt],
@@ -2210,7 +2269,7 @@
         const FILLER_BOUNDARY = '(^|[、，,。．！？!?\\s「『（(])';
         const FILLER_REGEXES = [
             new RegExp(FILLER_BOUNDARY + '(?:えーっと|えーと|えっと|ええと|えーー*っと|あのー+|そのー+|うーん+|うーむ|んーー*)[、，,]?\\s*', 'g'),
-            new RegExp(FILLER_BOUNDARY + '(?:えー+|ええ|あの|その|まあ|まー+|あー+|うー+)[、，,]\\s*', 'g'),
+            new RegExp(FILLER_BOUNDARY + '(?:えー+|あの|まあ|まー+|あー+|うー+)[、，,]\\s*', 'g'),
             /(^|[\s,.、。!?])(?:um+|uh+|uhm|erm|er)(?=[\s,.、。!?]|$)[,、]?\s*/gi
         ];
 
@@ -2437,11 +2496,26 @@
             };
 
             const res = await callGeminiWithRetry(payload, { expectJson: true, onStatusUpdate });
-            return res.data.paragraphs;
+            return { paragraphs: res.data.paragraphs, truncated: !!res.truncated };
         }
 
-        // 「文字起こしを実行する」ボタン
-        document.getElementById('btn-start-transcribe').addEventListener('click', async () => {
+        function updateResumeTranscribeButton(visible, nextPartNum = 0, totalParts = 0) {
+            const btnResume = document.getElementById('btn-resume-transcribe');
+            const labelResume = document.getElementById('label-resume-transcribe');
+            if (!btnResume || !labelResume) return;
+            if (visible && nextPartNum > 0) {
+                labelResume.textContent = totalParts > 0
+                    ? `続きから再開（パート${nextPartNum}/${totalParts}）`
+                    : `続きから再開（パート${nextPartNum}〜）`;
+                btnResume.classList.remove('hidden');
+                btnResume.classList.add('inline-flex');
+            } else {
+                btnResume.classList.add('hidden');
+                btnResume.classList.remove('inline-flex');
+            }
+        }
+
+        async function runTranscription(resumeFromState = null) {
             if (!currentAudioBlob || isTranscribing) return;
 
             const userApiKey = getSavedApiKey();
@@ -2454,28 +2528,60 @@
 
             isTranscribing = true;
             const btnStart = document.getElementById('btn-start-transcribe');
+            const btnResume = document.getElementById('btn-resume-transcribe');
             btnStart.disabled = true;
             btnStart.classList.add('opacity-50', 'cursor-not-allowed');
+            if (btnResume) btnResume.disabled = true;
             setOutputActionsEnabled(false);
 
-            finalTranscriptText = "";
-            finalTranscriptParagraphs = [];
-            cachedMinutesText = "";
-            cachedMinutesSource = "";
-            currentHistoryId = null;
+            const isResuming = Boolean(resumeFromState);
+            let allParagraphs = isResuming ? (resumeFromState.paragraphs || []).slice() : [];
+            let prevSpeakerNotes = isResuming ? (resumeFromState.prevSpeakerNotes || "") : "";
+            let prevLastUtterances = isResuming ? (resumeFromState.prevLastUtterances || "") : "";
+            let startPartIdx = isResuming ? (resumeFromState.nextPartIdx || 0) : 0;
+            let truncatedParts = [];
+
+            if (!isResuming) {
+                finalTranscriptText = "";
+                finalTranscriptParagraphs = [];
+                cachedMinutesText = "";
+                cachedMinutesSource = "";
+                currentHistoryId = null;
+                pendingResumeState = null;
+                prevRecheckBackup = null;
+                const undoBtn = document.getElementById('btn-undo-recheck-speakers');
+                if (undoBtn) { undoBtn.classList.add('hidden'); undoBtn.classList.remove('inline-flex'); }
+                updateResumeTranscribeButton(false);
+            }
 
             const transcriptOutput = document.getElementById('transcript-output');
-            transcriptOutput.textContent = "";
+            transcriptOutput.textContent = isResuming ? formatParagraphsToDisplayText(allParagraphs) : "";
             document.getElementById('speaker-replace-panel').classList.add('hidden');
 
             document.getElementById('result-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+            let currentPartIdx = startPartIdx;
+            let totalParts = 1;
+            let decodeCtx = null;
 
             try {
                 updateProgressUI('running', 5, '進行状況：音声データを解析・分割しています...', 'ブラウザ内で音声をデコードし、15分ごと（20秒重複）のパートに自動分割しています。');
 
                 const arrayBuffer = await currentAudioBlob.arrayBuffer();
-                const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
-                const audioBuffer = await decodeCtx.decodeAudioData(arrayBuffer);
+                // A2 & A3: 最初から OfflineAudioContext(1, 1, 16000) で16kHzに展開しピークメモリを削減
+                const targetSampleRate = 16000;
+                decodeCtx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 1, targetSampleRate);
+                const decodedBuffer = await decodeCtx.decodeAudioData(arrayBuffer);
+                let audioBuffer = decodedBuffer;
+                if (decodedBuffer.sampleRate !== targetSampleRate || decodedBuffer.numberOfChannels !== 1) {
+                    const offlineLength = Math.max(1, Math.ceil(decodedBuffer.duration * targetSampleRate));
+                    const offlineCtx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, offlineLength, targetSampleRate);
+                    const sourceNode = offlineCtx.createBufferSource();
+                    sourceNode.buffer = decodedBuffer;
+                    sourceNode.connect(offlineCtx.destination);
+                    sourceNode.start(0);
+                    audioBuffer = await offlineCtx.startRendering();
+                }
 
                 const totalDuration = audioBuffer.duration;
                 const sampleRate = audioBuffer.sampleRate;
@@ -2489,14 +2595,12 @@
                 if (bounds.length > 1 && totalDuration - bounds[bounds.length - 1] < 120) {
                     bounds.pop();
                 }
-                const totalParts = Math.max(1, bounds.length);
+                totalParts = Math.max(1, bounds.length);
 
-                let allParagraphs = [];
-                let prevSpeakerNotes = "";
-                let prevLastUtterances = "";
                 let lastUsedModel = "";
 
-                for (let i = 0; i < totalParts; i++) {
+                for (let i = startPartIdx; i < totalParts; i++) {
+                    currentPartIdx = i;
                     const segStartSec = bounds[i];
                     const segEndSec = i + 1 < totalParts ? bounds[i + 1] : totalDuration;
                     const actualStartSec = i > 0 ? Math.max(0, segStartSec - OVERLAP_SECONDS) : segStartSec;
@@ -2514,7 +2618,7 @@
                     );
 
                     const wavBlob = audioBufferToWavBlob(audioBuffer, startSample, endSample);
-                    const chunkRes = await transcribeSingleChunk(
+                    let chunkRes = await transcribeSingleChunk(
                         wavBlob,
                         i + 1,
                         totalParts,
@@ -2528,6 +2632,34 @@
                             updateProgressUI('running', basePercent, `進行状況：AIが文字起こし中（パート ${i + 1} / ${totalParts}）`, statusMsg);
                         }
                     );
+
+                    // B2: 出力が上限（MAX_TOKENS）で途中終了した場合は1回だけ自動でやり直す
+                    if (chunkRes.truncated) {
+                        updateProgressUI(
+                            'running',
+                            basePercent,
+                            `進行状況：パート ${i + 1} を再試行中...`,
+                            `パート ${i + 1} の出力が途中で切れたため、自動で1回やり直しています…`
+                        );
+                        chunkRes = await transcribeSingleChunk(
+                            wavBlob,
+                            i + 1,
+                            totalParts,
+                            segStartSec,
+                            segEndSec,
+                            overlapSec,
+                            prevSpeakerNotes,
+                            prevLastUtterances,
+                            participantsHint,
+                            (statusMsg) => {
+                                updateProgressUI('running', basePercent, `進行状況：パート ${i + 1} を再試行中...`, statusMsg);
+                            }
+                        );
+                        if (chunkRes.truncated) {
+                            truncatedParts.push(i + 1);
+                            showToast(`警告：パート${i + 1}の終わりが欠けている可能性があります`, "error");
+                        }
+                    }
 
                     lastUsedModel = chunkRes.model || lastUsedModel;
                     const chunkParagraphs = chunkRes.data.paragraphs || [];
@@ -2544,36 +2676,93 @@
                     finalTranscriptParagraphs = allParagraphs;
                     finalTranscriptText = formatParagraphsToDisplayText(finalTranscriptParagraphs);
                     transcriptOutput.textContent = finalTranscriptText;
+
+                    // B5: パート完了ごとに履歴へ途中保存（続きから再開できるようにする）
+                    pendingResumeState = (i + 1 < totalParts)
+                        ? { nextPartIdx: i + 1, totalParts, prevSpeakerNotes, prevLastUtterances }
+                        : null;
+                    await upsertCurrentTranscriptToHistory();
                 }
 
-                await decodeCtx.close();
+                if (decodeCtx && typeof decodeCtx.close === 'function') await decodeCtx.close();
+                pendingResumeState = null;
+                updateResumeTranscribeButton(false);
 
+                const truncNotice = truncatedParts.length > 0
+                    ? ` ※パート${truncatedParts.join('・')}の終わりが欠けている可能性があります。`
+                    : '';
                 updateProgressUI(
                     'done',
                     100,
                     `進行状況：文字起こし完了！（全${totalParts}パート処理済 / ${lastUsedModel || 'Gemini'}）`,
-                    '必要に応じて「話者名の一括置換」や「AIで話者ラベルを再校正」を行い、Word・Markdown・AI要約議事録を保存してください。'
+                    `必要に応じて「話者名の一括置換」や「AIで話者ラベルを再校正」を行い、Word・Markdown・AI要約議事録を保存してください。${truncNotice}`
                 );
 
                 buildSpeakerReplacer(finalTranscriptParagraphs);
                 setOutputActionsEnabled(true);
                 await upsertCurrentTranscriptToHistory();
-                showToast("高精度文字起こしが完了し、音声と一緒に履歴へ自動保存しました！", "success");
+                showToast(
+                    truncatedParts.length > 0
+                        ? `文字起こしが完了しました（パート${truncatedParts.join('・')}の末尾が欠けている可能性があります）`
+                        : "高精度文字起こしが完了し、音声と一緒に履歴へ自動保存しました！",
+                    truncatedParts.length > 0 ? "info" : "success"
+                );
 
             } catch (err) {
                 console.error("Transcription failed:", err);
+                const hasCompletedSome = allParagraphs.length > 0;
+                if (hasCompletedSome) {
+                    pendingResumeState = {
+                        nextPartIdx: currentPartIdx,
+                        totalParts,
+                        prevSpeakerNotes,
+                        prevLastUtterances
+                    };
+                    finalTranscriptParagraphs = allParagraphs;
+                    finalTranscriptText = formatParagraphsToDisplayText(finalTranscriptParagraphs);
+                    transcriptOutput.textContent = finalTranscriptText;
+                    buildSpeakerReplacer(finalTranscriptParagraphs);
+                    setOutputActionsEnabled(true);
+                    await upsertCurrentTranscriptToHistory();
+                    updateResumeTranscribeButton(true, currentPartIdx + 1, totalParts);
+                }
+                const errPercent = totalParts > 0 ? Math.round((currentPartIdx / totalParts) * 100) : 0;
                 updateProgressUI(
                     'error',
-                    0,
-                    '進行状況：エラーが発生しました',
-                    err.message || '通信エラーまたは音声データの読み込みに失敗しました。APIキーや通信環境をご確認ください。'
+                    errPercent,
+                    hasCompletedSome
+                        ? `進行状況：パート ${currentPartIdx + 1} / ${totalParts} でエラー（完了分は保存済）`
+                        : '進行状況：エラーが発生しました',
+                    (err.message || '通信エラーまたは音声データの読み込みに失敗しました。APIキーや通信環境をご確認ください。')
+                        + (hasCompletedSome ? ' 「続きから再開」ボタンで未完了のパートからやり直せます。' : '')
                 );
-                showToast("文字起こし中にエラーが発生しました", "error");
+                showToast(
+                    hasCompletedSome
+                        ? `パート${currentPartIdx + 1}でエラーが発生しました（完了済みの${currentPartIdx}パート分は保存済みです）`
+                        : "文字起こし中にエラーが発生しました",
+                    "error"
+                );
             } finally {
+                if (decodeCtx && typeof decodeCtx.close === 'function') {
+                    await decodeCtx.close().catch(() => {});
+                }
                 isTranscribing = false;
                 btnStart.disabled = false;
                 btnStart.classList.remove('opacity-50', 'cursor-not-allowed');
+                if (btnResume) btnResume.disabled = false;
             }
+        }
+
+        // 「文字起こしを実行する」ボタン
+        document.getElementById('btn-start-transcribe').addEventListener('click', () => runTranscription(null));
+
+        // B5: 「続きから再開」ボタン
+        document.getElementById('btn-resume-transcribe').addEventListener('click', () => {
+            if (!pendingResumeState) return;
+            runTranscription({
+                ...pendingResumeState,
+                paragraphs: finalTranscriptParagraphs
+            });
         });
 
         // 手動「AIで話者ラベルを再校正」ボタン（JSONスキーマ出力で全体を再整理）
@@ -2598,23 +2787,47 @@
             try {
                 const participantsHint = getParticipantsInputValue();
                 const sourceData = finalTranscriptParagraphs.length > 0 ? finalTranscriptParagraphs : finalTranscriptText;
-                const correctedParagraphs = await proofreadSpeakerLabels(sourceData, participantsHint, (statusMsg) => {
+                const recheckRes = await proofreadSpeakerLabels(sourceData, participantsHint, (statusMsg) => {
                     updateProgressUI('running', 95, '進行状況：話者ラベルを再校正中...', statusMsg);
                 });
+                const correctedParagraphs = recheckRes.paragraphs;
+
+                // B3: 途中で切れた場合（truncated）は採用しない
+                if (recheckRes.truncated) {
+                    updateProgressUI('done', 100, '進行状況：話者ラベルの再校正を中止しました', 'AIの出力が上限で途切れたため、元のテキストをそのまま保持しました。');
+                    showToast("再校正の出力が途中で切れたため採用せず、元のテキストを保持しました", "error");
+                    return;
+                }
+
+                // B3: 話者名を除いた発言本文の文字数が変わっていないかを検証（±5%以内のみ採用）
+                const countBodyChars = (arr) => arr.map(p => String(p.text || '').replace(/[\s、，。．！？!?]/g, '')).join('').length;
+                const origParagraphsForCheck = finalTranscriptParagraphs.length > 0 ? finalTranscriptParagraphs : parsePlainTextToParagraphs(finalTranscriptText);
+                const origBodyLen = countBodyChars(origParagraphsForCheck);
+                const newBodyLen = countBodyChars(correctedParagraphs);
+                const bodyRatio = origBodyLen > 0 ? (newBodyLen / origBodyLen) : 1;
 
                 const correctedText = formatParagraphsToDisplayText(correctedParagraphs);
-                if (correctedText && correctedText.length >= finalTranscriptText.length * 0.7) {
+                if (correctedText && bodyRatio >= 0.95 && bodyRatio <= 1.05) {
+                    // B3: 再校正前の内容を1つバックアップ保存し、「元に戻す」ボタンを表示
+                    prevRecheckBackup = {
+                        text: finalTranscriptText,
+                        paragraphs: JSON.parse(JSON.stringify(finalTranscriptParagraphs))
+                    };
+                    const undoBtn = document.getElementById('btn-undo-recheck-speakers');
+                    if (undoBtn) { undoBtn.classList.remove('hidden'); undoBtn.classList.add('inline-flex'); }
+
                     finalTranscriptParagraphs = correctedParagraphs;
                     finalTranscriptText = correctedText;
                     cachedMinutesText = "";
                     cachedMinutesSource = "";
                     document.getElementById('transcript-output').textContent = finalTranscriptText;
                     buildSpeakerReplacer(finalTranscriptParagraphs);
-                    updateProgressUI('done', 100, '進行状況：話者ラベルの再校正が完了しました', '会話全体の流れから話者ラベルと改行位置を整えました。');
+                    updateProgressUI('done', 100, '進行状況：話者ラベルの再校正が完了しました', '会話全体の流れから話者ラベルと改行位置を整えました（不具合がある場合は「元に戻す」を押してください）。');
                     await upsertCurrentTranscriptToHistory();
-                    showToast("話者ラベルの再校正が完了し、履歴を更新しました！", "success");
+                    showToast("話者ラベルの再校正が完了しました！（「元に戻す」で前の状態に戻せます）", "success");
                 } else {
-                    showToast("再校正結果が短すぎたため、元のテキストを保持しました", "error");
+                    updateProgressUI('done', 100, '進行状況：話者ラベルの再校正を中止しました', '発言本文の文字数が元と変わったため、元のテキストをそのまま保持しました。');
+                    showToast(`発言本文が変化したため（本文比 ${Math.round(bodyRatio * 100)}%）採用せず、元のテキストを保持しました`, "error");
                 }
             } catch (err) {
                 console.error("Speaker recheck error:", err);
@@ -2624,6 +2837,25 @@
                 btn.disabled = false;
                 label.textContent = "AIで話者ラベルを再校正";
             }
+        });
+
+        // B3: 再校正前の状態へ「元に戻す」ボタン
+        document.getElementById('btn-undo-recheck-speakers').addEventListener('click', async () => {
+            if (!prevRecheckBackup) return;
+            finalTranscriptText = prevRecheckBackup.text;
+            finalTranscriptParagraphs = prevRecheckBackup.paragraphs;
+            prevRecheckBackup = null;
+            cachedMinutesText = "";
+            cachedMinutesSource = "";
+
+            const undoBtn = document.getElementById('btn-undo-recheck-speakers');
+            if (undoBtn) { undoBtn.classList.add('hidden'); undoBtn.classList.remove('inline-flex'); }
+
+            document.getElementById('transcript-output').textContent = finalTranscriptText;
+            buildSpeakerReplacer(finalTranscriptParagraphs.length > 0 ? finalTranscriptParagraphs : finalTranscriptText);
+            await upsertCurrentTranscriptToHistory();
+            updateProgressUI('done', 100, '進行状況：再校正前の状態に戻しました', '話者ラベルの再校正を取り消し、履歴も復元しました。');
+            showToast("話者ラベルの再校正を取り消し、元の状態に戻しました", "info");
         });
 
         // ==========================================
@@ -2774,28 +3006,31 @@
                 const info = getResolvedMeetingTitle();
                 const { Document, Packer, Paragraph, TextRun, HeadingLevel, BorderStyle } = window.docx;
 
-                const lines = normalizeTranscriptSpacing(finalTranscriptText).split('\n');
+                // C4: finalTranscriptParagraphs の話者名データを使って太字判定する（「時間：15時から」等の誤認を防止）
                 const bodyParagraphs = [];
+                const sourceParagraphs = (Array.isArray(finalTranscriptParagraphs) && finalTranscriptParagraphs.length > 0)
+                    ? finalTranscriptParagraphs
+                    : parsePlainTextToParagraphs(finalTranscriptText);
 
-                lines.forEach((line) => {
-                    const trimmed = line.trim();
-                    if (!trimmed) return;
+                let prevSpeaker = null;
+                sourceParagraphs.forEach((p) => {
+                    const spk = String(p.speaker || '').trim();
+                    const txt = String(p.text || '').trim();
+                    if (!txt) return;
 
-                    // 「話者名：発言」の形式を検出し、話者名を太字にして見やすく整形（行間・段落間隔をコンパクトに調整）
-                    const speakerMatch = trimmed.match(/^([^：:\n]{1,25}[：:])(.*)$/);
-                    if (speakerMatch) {
+                    if (spk && spk !== prevSpeaker) {
                         bodyParagraphs.push(
                             new Paragraph({
                                 children: [
                                     new TextRun({
-                                        text: speakerMatch[1],
+                                        text: `${spk}：`,
                                         bold: true,
                                         color: "0F172A",
                                         size: 21,
                                         font: "游ゴシック"
                                     }),
                                     new TextRun({
-                                        text: speakerMatch[2],
+                                        text: txt,
                                         size: 21,
                                         font: "游ゴシック"
                                     })
@@ -2803,12 +3038,13 @@
                                 spacing: { before: 0, after: 45, line: 260 }
                             })
                         );
+                        prevSpeaker = spk;
                     } else {
                         bodyParagraphs.push(
                             new Paragraph({
                                 children: [
                                     new TextRun({
-                                        text: trimmed,
+                                        text: txt,
                                         size: 21,
                                         font: "游ゴシック"
                                     })
@@ -2939,82 +3175,97 @@
         });
 
         function getMinutesStylePrompt(style) {
+            const commonRules = `【共通の厳守ルール】
+- 文字起こしに書かれていない事実・担当者・期限・数値は絶対に書かない。推測で補わず、不明な場合は「（記録なし）」と書く。
+- 発言中の「明日」「来週」「今月末」などの相対的な日付表現は、提供される「実施日」を基準に解釈する（特定できない場合は元の表現のまま残す）。
+- 文字起こしの話者ラベルは音声認識の誤りで入れ替わっている可能性があるため、発言者名を過度に断定せず、文脈と整合する場合のみ記載する（確証がない場合は主語を省くか「発言者」等とする）。
+- 前置きや挨拶（「承知いたしました」など）は一切書かず、見出しから直接出力する。`;
+
             if (style === 'meeting') {
                 return `あなたは学校現場（職員会議・学年会・委員会など）の議事録作成を担当する優秀な書記です。
-提供される文字起こし全文をもとに、教職員が「何が決まり、誰がいつまでに何をするか」を一目で把握できる実用的な議事録を作成してください。
+提供される会議情報と文字起こし全文をもとに、教職員が「何が決まり、誰がいつまでに何をするか」を一目で把握できる簡潔・実用的な議事録を作成してください。
+
+【分量の目安】★★★☆☆（結論・ToDo特化／簡潔で要点に絞る）
+${commonRules}
 
 【出力フォーマット（Markdown形式）】
-※前置きや挨拶（「承知いたしました」など）は一切書かず、見出しから直接出力してください。
 
 ## 1. 会議の概要
 （今回の会議の目的・全体テーマを2〜3行で簡潔に記述）
 
 ## 2. 決定事項（最重要）
-（会議で合意・決定された内容を箇条書き「- 」で明確にリストアップ）
+（会議で合意・決定された内容を箇条書き「- 」で簡潔にリストアップ。明確な決定がない場合は「（記録なし）」と書く）
 
 ## 3. 今後の対応・役割分担（ToDo）
-（誰が・いつまでに・何を行うか、今後のスケジュールや連絡事項を箇条書き「- 」で整理）
+（発言の中で**明示された**担当者・期限・作業内容のみを箇条書き「- 」で整理。担当や期限が言及されていない場合は推測せず「（記録なし）」と書く）
 
 ## 4. 議題ごとの議論・発言要旨
-（話題ごとに「### 議題名」の小見出しをつけ、主な意見や経緯、発言者のポイントを簡潔に整理）`;
+（話題ごとに「### 議題名」の小見出しをつけ、主な意見や経緯のポイントを簡潔に整理）`;
             }
 
             if (style === 'training') {
-                return `あなたは校内研修や教育講演の記録を担当する優秀な書記です。
-提供される文字起こし全文をもとに、教職員が後から振り返りや実践に活かせる「研修記録・学びのまとめ」を作成してください。
+                return `あなたは校内研修や教育講演の公式記録を担当する優秀な書記です。
+提供される基本情報と文字起こし全文をもとに、参加できなかった教職員も講義の全体像や具体例をしっかり理解できる「詳細な研修記録・講義ノート」を作成してください。
+
+【分量の目安】★★★★☆（解説しっかり・詳細／省略しすぎず丁寧に記述）
+${commonRules}
 
 【出力フォーマット（Markdown形式）】
-※前置きや挨拶（「承知いたしました」など）は一切書かず、見出しから直接出力してください。
 
 ## 1. 研修のテーマ・ねらい
-（今回の研修・講義の主題と目的を2〜3行で記述）
+（講義・研修の正式な主題、背景、到達目標・ねらいを3〜4行で丁寧に記述）
 
-## 2. 講義・研修の要点（章立て整理）
-（話された流れやトピックごとに「### トピック名」の小見出しをつけ、講師や発表者の重要な解説・具体例を箇条書き「- 」で分かりやすく整理）
+## 2. 講義・研修の要点（章立て詳細解説）
+（講義の進行に沿って「### 第1章：トピック名」のように章立てし、講師や発表者の解説・理論・具体例・データを省略せず丁寧に箇条書き「- 」で整理する）
 
-## 3. 重要キーワード・実践のポイント
-（明日の授業や校務に活かせる具体的なポイントや重要語句を箇条書き「- 」で抽出）
+## 3. 実践ポイント・重要語句
+（校内全体で共有したい具体的な指導ポイントや重要キーワードを、簡単な意味・背景とともに箇条書き「- 」で抽出）
 
 ## 4. 全体のまとめ
-（研修全体の総括を3〜4行で記述）`;
+（講義全体を総括する内容を3〜4行で記述）`;
             }
 
             if (style === 'report') {
-                return `あなたは学校教員の研修振り返り・出張復命書を作成する優秀なアシスタントです。
-提供される文字起こし全文をもとに、自己研修の振り返りや管理職・同僚の先生方への出張報告として使える「個人メモ・振り返りシート風」で整理してください。
+                return `あなたは学校教員の出張復命書・自己研修レポートを作成する優秀なアシスタントです。
+提供される基本情報と文字起こし全文をもとに、管理職や同僚へ提出・共有する「出張報告・実践提案レポート」を作成してください。講義の丸写しではなく、**自校での活用と今後のアクション**に重点を置いて整理します。
+
+【分量の目安】★★★☆☆（実践・所感重視／事実とAI提案を明確に区別）
+${commonRules}
+- 「3. 自校・自分の授業への応用アイデア」に含める提案内容は、文字起こし内の事実と混同しないよう必ず各項目の末尾または見出しに「（AIによる提案）」と明記すること。
 
 【出力フォーマット（Markdown形式）】
-※前置きや挨拶（「承知いたしました」など）は一切書かず、見出しから直接出力してください。
 
-## 1. 研修・講演の概要
-（研修の主題や全体のテーマを2〜3行で簡潔に記述）
+## 1. 出張・研修の概要
+（参加した研修・講演のテーマと全体像を2〜3行で簡潔に要約。復命書の冒頭にそのまま使える簡潔な報告調で書く）
 
-## 2. 学んだこと・重要トピック
-（話された内容や講義のポイントを「### トピック名」の小見出しごとに整理し、具体的な知見やデータを箇条書き「- 」で記述）
+## 2. 持ち帰り知見・重要トピック（事実ベース）
+（文字起こしから確認できる重要な知見・事例・数値のみを「### トピック名」ごとに箇条書き「- 」で簡潔に整理する。記載のない情報は書かない）
 
-## 3. 自校・自分の授業への応用アイデア
-（今回の学びから、自分の授業づくり・学級経営・校務改善に取り入れられそうな具体的な実践アイデアを箇条書き「- 」で整理）
+## 3. 自校・自分の授業への応用アイデア（AIによる提案）
+（上記2の学びを踏まえ、自校の授業づくり・学級経営・校務改善で試せそうな具体的な実践アイデアを箇条書き「- 」で整理する。各項目の末尾に「（AIによる提案）」と明記する）
 
 ## 4. 疑問点・今後の課題
-（さらに深めたい点や、今後検討・実践していくべき課題を箇条書きまたは3〜4行で簡潔に記述）`;
+（文字起こし内で課題として挙げられた点や、自校導入にあたって確認が必要な点を3〜4行または箇条書きで簡潔に記述。不明な場合は「（記録なし）」とする）`;
             }
 
             // standard（標準バランス型）
             return `あなたは学校現場（職員会議・学年会・委員会・校内研修・外部講師による講演など）の記録作成を担当する優秀な書記です。
-提供される文字起こし全文をもとに、教職員が後から読んで内容をすぐに把握できる、分かりやすく整理された「要約・記録（議事録）」を作成してください。
+提供される基本情報と文字起こし全文をもとに、教職員が後から読んで内容をすぐに把握できる、バランスの良い「要約・記録（議事録）」を作成してください。
+
+【分量の目安】★★★☆☆（標準バランス／過不足なくすっきり整理）
+${commonRules}
 
 【出力フォーマット（Markdown形式）】
 録音の内容が「会議」か「研修・講演」かを文脈から判断し、以下の構成で出力してください。
-※前置きや挨拶（「承知いたしました」など）は一切書かず、見出しから直接出力してください。
 
 ## 1. 概要・テーマ
 （今回の会議や研修の全体テーマ・目的を2〜3行で簡潔に記述）
 
 ## 2. 主な内容・ポイント
-（話された流れや話題・講義の章立てごとに「### 話題タイトル」の小見出しをつけ、要点を箇条書き「- 」で分かりやすく整理。発言者や講師の重要な指摘も反映すること）
+（話された流れや話題・講義の章立てごとに「### 話題タイトル」の小見出しをつけ、要点を箇条書き「- 」で分かりやすく整理）
 
 ## 3. 決定事項・今後の対応
-（※会議などで「決まったこと」「今後の予定・連絡事項・役割分担」が話されていた場合のみ、このセクションを出力して箇条書きでまとめること。研修や講演など、決定事項やアクションがない内容の場合は、この「## 3. 決定事項・今後の対応」のセクション自体を出力せず省略すること）
+（※会議などで「決まったこと」「今後の予定・連絡事項・役割分担」が話されていた場合のみ、このセクションを出力して箇条書きでまとめること。担当や期限が明示されていないものは推測せず「（記録なし）」とする。研修や講演など、決定事項やアクションがない内容の場合は、この「## 3. 決定事項・今後の対応」のセクション自体を出力せず省略すること）
 
 ## まとめ・重要キーワード
 （研修での学びの要点、または会議全体の結論を締めくくりとして簡潔に整理）`;
@@ -3022,13 +3273,22 @@
 
         async function callGeminiSummarizeMinutes(transcriptText, style) {
             const systemInstruction = getMinutesStylePrompt(style);
+            const info = getResolvedMeetingTitle();
+            const participants = getParticipantsInputValue();
+            const metaLines = [
+                `- 会議・研修名：${info.title}`,
+                `- 実施日：${info.dateStr}`
+            ];
+            if (participants) {
+                metaLines.push(`- 参加者：${participants}`);
+            }
 
             const payload = {
                 contents: [
                     {
                         role: "user",
                         parts: [
-                            { text: `以下の文字起こしデータから、指定されたスタイルで整理された文章を作成してください。\n\n【文字起こしデータ】\n${transcriptText}` }
+                            { text: `以下の基本情報と文字起こしデータから、指定されたスタイルで整理された文章を作成してください。\n\n【基本情報】\n${metaLines.join('\n')}\n\n【文字起こしデータ】\n${transcriptText}` }
                         ]
                     }
                 ],
@@ -3037,7 +3297,8 @@
                 }
             };
 
-            return await callGeminiWithRetry(payload);
+            const res = await callGeminiWithRetry(payload);
+            return res.text;
         }
 
         async function getOrGenerateMinutesText() {
@@ -3129,28 +3390,35 @@
                 const bodyParagraphs = [];
 
                 lines.forEach((line) => {
-                    const trimmed = line.trim();
+                    const rawLine = line.replace(/\r$/, '');
+                    const trimmed = rawLine.trim();
                     if (!trimmed) return;
 
-                    // Markdown見出し（## / ###）と箇条書き（- / *）をWordの適切な書式に変換（行間・余白をコンパクトに調整）
-                    if (trimmed.startsWith('## ')) {
+                    // C4: # / ## / ### / #### 見出し、字下げ箇条書き、1. 番号付きリストに対応
+                    const headingMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+                    const bulletMatch = rawLine.match(/^(\s*)[-*]\s+(.*)$/);
+                    const orderedMatch = rawLine.match(/^(\s*)(\d+\.\s+.*)$/);
+
+                    if (headingMatch) {
+                        const level = headingMatch[1].length;
+                        const headingText = headingMatch[2].replace(/\*\*/g, '');
+                        const headingMap = {
+                            1: HeadingLevel.HEADING_1,
+                            2: HeadingLevel.HEADING_2,
+                            3: HeadingLevel.HEADING_3,
+                            4: HeadingLevel.HEADING_4
+                        };
                         bodyParagraphs.push(
                             new Paragraph({
-                                text: trimmed.replace(/^##\s+/, ''),
-                                heading: HeadingLevel.HEADING_2,
-                                spacing: { before: 140, after: 50 }
+                                text: headingText,
+                                heading: headingMap[level] || HeadingLevel.HEADING_3,
+                                spacing: { before: level <= 2 ? 140 : 100, after: level <= 2 ? 50 : 40 }
                             })
                         );
-                    } else if (trimmed.startsWith('### ')) {
-                        bodyParagraphs.push(
-                            new Paragraph({
-                                text: trimmed.replace(/^###\s+/, ''),
-                                heading: HeadingLevel.HEADING_3,
-                                spacing: { before: 100, after: 40 }
-                            })
-                        );
-                    } else if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
-                        const bulletText = trimmed.replace(/^[-*]\s+/, '').replace(/\*\*/g, '');
+                    } else if (bulletMatch) {
+                        const indentSpaces = bulletMatch[1].replace(/\t/g, '  ').length;
+                        const bulletLevel = Math.min(3, Math.floor(indentSpaces / 2));
+                        const bulletText = bulletMatch[2].replace(/\*\*/g, '');
                         bodyParagraphs.push(
                             new Paragraph({
                                 children: [
@@ -3160,7 +3428,23 @@
                                         font: "游ゴシック"
                                     })
                                 ],
-                                bullet: { level: 0 },
+                                bullet: { level: bulletLevel },
+                                spacing: { before: 0, after: 40, line: 255 }
+                            })
+                        );
+                    } else if (orderedMatch) {
+                        const indentSpaces = orderedMatch[1].replace(/\t/g, '  ').length;
+                        const orderedText = orderedMatch[2].replace(/\*\*/g, '');
+                        bodyParagraphs.push(
+                            new Paragraph({
+                                children: [
+                                    new TextRun({
+                                        text: orderedText,
+                                        size: 21,
+                                        font: "游ゴシック"
+                                    })
+                                ],
+                                indent: { left: 360 + Math.floor(indentSpaces / 2) * 320, hanging: 240 },
                                 spacing: { before: 0, after: 40, line: 255 }
                             })
                         );
