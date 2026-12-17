@@ -2074,9 +2074,63 @@
             return null;
         }
 
+        // 1日の上限（太平洋時間で日付が変わるまで記録）＆ 混雑時の後回し管理
+        const EXHAUSTED_MODELS_STORAGE_KEY = 'myna_exhausted_models_v1';
+        const MODEL_COOLDOWN_MS = 10 * 60 * 1000; // 10分間後回し
+        const FETCH_TIMEOUT_MS = 5 * 60 * 1000;   // 5分の制限時間
+        const modelBusyUntil = {}; // { [modelName]: timestampMs }
+
+        function getPacificDateString() {
+            return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
+        }
+
+        function loadExhaustedModelsToday() {
+            try {
+                const raw = localStorage.getItem(EXHAUSTED_MODELS_STORAGE_KEY);
+                if (!raw) return [];
+                const parsed = JSON.parse(raw);
+                return parsed && parsed.day === getPacificDateString() && Array.isArray(parsed.models)
+                    ? parsed.models
+                    : [];
+            } catch (e) {
+                return [];
+            }
+        }
+
+        function markModelExhaustedToday(modelName) {
+            try {
+                const list = loadExhaustedModelsToday();
+                if (!list.includes(modelName)) list.push(modelName);
+                localStorage.setItem(EXHAUSTED_MODELS_STORAGE_KEY, JSON.stringify({
+                    day: getPacificDateString(),
+                    models: list
+                }));
+            } catch (e) {}
+        }
+
+        function parseRetryDelaySeconds(errText, fallbackSec = 60) {
+            try {
+                const data = JSON.parse(errText);
+                const details = (data && data.error && Array.isArray(data.error.details)) ? data.error.details : [];
+                for (const d of details) {
+                    if (d && /RetryInfo/i.test(d['@type'] || '') && d.retryDelay) {
+                        const sec = parseFloat(String(d.retryDelay));
+                        if (!isNaN(sec) && sec > 0) return Math.ceil(sec);
+                    }
+                }
+            } catch (e) {}
+            const m = String(errText || '').match(/retryDelay["']?\s*[:=]\s*["']?([0-9]+(?:\.[0-9]+)?)s/i);
+            if (m) {
+                const sec = parseFloat(m[1]);
+                if (!isNaN(sec) && sec > 0) return Math.ceil(sec);
+            }
+            return fallbackSec;
+        }
+
         // カウントダウン表示付き待機
         async function waitWithCountdown(totalSec, statusPrefix, onStatusUpdate) {
-            for (let rem = totalSec; rem > 0; rem--) {
+            const secs = Math.max(1, Math.ceil(totalSec));
+            for (let rem = secs; rem > 0; rem--) {
                 if (typeof onStatusUpdate === 'function') {
                     onStatusUpdate(`${statusPrefix} ${rem}秒後に自動再試行します…`);
                 }
@@ -2084,7 +2138,7 @@
             }
         }
 
-        // 汎用 Gemini API 呼び出し（x-goog-api-keyヘッダー、自動リトライ3s/6s/12s、多段階モデル切替）
+        // 汎用 Gemini API 呼び出し
         async function callGeminiWithRetry(basePayload, options = {}) {
             const { expectJson = false, onStatusUpdate = null } = options;
             const userApiKey = getSavedApiKey();
@@ -2099,161 +2153,251 @@
                 await refreshAvailableModels(userApiKey).catch(() => {});
             }
 
-            const modelsToTry = getOrderedModelsToTry();
-            const retryWaitSecs = [3, 6, 12];
+            const allCandidateModels = getOrderedModelsToTry();
             let lastError = null;
+            let cooldownWaits = 0;
+            const maxCooldownWaits = 3;
 
-            for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
-                const modelName = modelsToTry[mIdx];
-                if (mIdx > 0 && typeof onStatusUpdate === 'function') {
-                    onStatusUpdate(`混雑・制限のため代替モデル（${modelName}）へ自動切替して続行中…`);
+            while (true) {
+                const exhausted = loadExhaustedModelsToday();
+                const now = Date.now();
+                const usableNotExhausted = allCandidateModels.filter(m => !exhausted.includes(m));
+                if (usableNotExhausted.length === 0) {
+                    throw new Error("利用可能なすべてのモデルが1日の上限に達しました。太平洋時間の日付が変わった後（日本時間の16〜17時ごろ）に再度お試しください。");
                 }
 
-                // モデル世代に応じた generationConfig 調整（Gemini 1.x/2.x のみ temperature: 0.2、3系はデフォルト）
-                const payload = JSON.parse(JSON.stringify(basePayload));
-                payload.generationConfig = payload.generationConfig || {};
-                if (/^gemini-(1|2)\./.test(modelName)) {
-                    if (payload.generationConfig.temperature === undefined) {
-                        payload.generationConfig.temperature = 0.2;
+                // 後回し中でないモデルを優先し、なければ少し待ってから再試行する
+                let modelsToTry = usableNotExhausted.filter(m => !(modelBusyUntil[m] > now));
+                if (modelsToTry.length === 0) {
+                    if (cooldownWaits >= maxCooldownWaits) {
+                        throw lastError || new Error("すべてのモデルが混雑しています。しばらく時間を置いて再度お試しください。");
                     }
-                } else {
-                    delete payload.generationConfig.temperature;
+                    cooldownWaits++;
+                    const earliest = Math.min(...usableNotExhausted.map(m => modelBusyUntil[m] || now));
+                    const waitSec = Math.max(15, Math.min(60, Math.ceil((earliest - now) / 1000)));
+                    await waitWithCountdown(waitSec, 'すべてのモデルが混雑中のため、', onStatusUpdate);
+                    usableNotExhausted.forEach(m => { delete modelBusyUntil[m]; });
+                    modelsToTry = usableNotExhausted.slice();
                 }
 
-                const apiUrl = `${GEMINI_API_BASE}/models/${encodeURIComponent(modelName)}:generateContent`;
-                const headers = { 'Content-Type': 'application/json' };
-                if (userApiKey) headers['x-goog-api-key'] = userApiKey;
+                for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+                    const modelName = modelsToTry[mIdx];
+                    if (typeof onStatusUpdate === 'function') {
+                        onStatusUpdate(
+                            mIdx > 0
+                                ? `代替モデル（${modelName}）で処理中…`
+                                : `（${modelName}）で処理中…`
+                        );
+                    }
 
-                for (let attempt = 0; attempt <= retryWaitSecs.length; attempt++) {
-                    try {
-                        const response = await fetch(apiUrl, {
-                            method: 'POST',
-                            headers,
-                            body: JSON.stringify(payload)
-                        });
+                    // モデル世代に応じた generationConfig 調整（Gemini 1.x/2.x のみ temperature: 0.2、3系はデフォルト）
+                    const payload = JSON.parse(JSON.stringify(basePayload));
+                    payload.generationConfig = payload.generationConfig || {};
+                    if (/^gemini-(1|2)\./.test(modelName)) {
+                        if (payload.generationConfig.temperature === undefined) {
+                            payload.generationConfig.temperature = 0.2;
+                        }
+                    } else {
+                        delete payload.generationConfig.temperature;
+                    }
 
-                        if (!response.ok) {
-                            const errText = await response.text();
-                            const status = response.status;
+                    const apiUrl = `${GEMINI_API_BASE}/models/${encodeURIComponent(modelName)}:generateContent`;
+                    const headers = { 'Content-Type': 'application/json' };
+                    if (userApiKey) headers['x-goog-api-key'] = userApiKey;
 
-                            // A4: 送信サイズ超過（HTTP 413 やサイズ超過系の 400）はモデルを切り替えずにすぐ停止
-                            const isSizeError = status === 413 || (status === 400 && /too large|exceed|size limit|payload size|request payload/i.test(errText));
-                            if (isSizeError) {
-                                throw new Error(`音声が大きすぎます。送信サイズの上限を超えたため処理を停止しました (HTTP ${status})`);
-                            }
+                    let busy5xxRetries = 0;  // 500番台は1回まで（10秒待機）
+                    let rpm429Retries = 0;   // 1分あたりの上限(429)は2回まで（retryDelay秒待機）
+                    let otherRetries = 0;    // 応答空・形式エラー等は2回まで
 
-                            // 404（モデル非存在）や 400（APIキー不正以外）/ 1日上限は即座に次モデルへ
-                            if (status === 404 || (status === 400 && !/api key/i.test(errText))) {
-                                lastError = new Error(`Model ${modelName} unavailable (${status}): ${errText}`);
+                    while (true) {
+                        const controller = new AbortController();
+                        const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+                        try {
+                            const response = await fetch(apiUrl, {
+                                method: 'POST',
+                                headers,
+                                body: JSON.stringify(payload),
+                                signal: controller.signal
+                            });
+
+                            if (!response.ok) {
+                                const errText = await response.text();
+                                const status = response.status;
+
+                                // A4: 送信サイズ超過（HTTP 413 やサイズ超過系の 400）はモデルを切り替えずにすぐ停止
+                                const isSizeError = status === 413 || (status === 400 && /too large|exceed|size limit|payload size|request payload/i.test(errText));
+                                if (isSizeError) {
+                                    throw new Error(`音声が大きすぎます。送信サイズの上限を超えたため処理を停止しました (HTTP ${status})`);
+                                }
+
+                                // 404（モデル非存在）や 400（APIキー不正以外）は即座に次モデルへ
+                                if (status === 404 || (status === 400 && !/api key/i.test(errText))) {
+                                    lastError = new Error(`Model ${modelName} unavailable (${status}): ${errText}`);
+                                    break;
+                                }
+                                if (status === 401 || status === 403 || (status === 400 && /api key/i.test(errText))) {
+                                    throw new Error(`APIキーが無効か権限がありません (HTTP ${status}): ${errText}`);
+                                }
+
+                                // 4. 1日の上限（429 daily / limit: 0）は localStorage に記録して太平洋時間の日付変更まで使わない
+                                const isDailyQuota = /limit:\s*0\b/i.test(errText) || (status === 429 && /per day|daily|PerDay/i.test(errText));
+                                if (isDailyQuota) {
+                                    markModelExhaustedToday(modelName);
+                                    lastError = new Error(`Model ${modelName} daily quota reached.`);
+                                    break;
+                                }
+
+                                // 5. 1分あたりの上限（429）は応答の retryDelay の秒数だけ待って2回まで再送
+                                if (status === 429) {
+                                    lastError = new Error(`HTTP 429: ${errText}`);
+                                    if (rpm429Retries < 2) {
+                                        rpm429Retries++;
+                                        const delaySec = parseRetryDelaySeconds(errText, 60);
+                                        await waitWithCountdown(
+                                            delaySec,
+                                            `利用上限のため（${modelName} / 再送 ${rpm429Retries}/2）`,
+                                            onStatusUpdate
+                                        );
+                                        if (typeof onStatusUpdate === 'function') {
+                                            onStatusUpdate(`（${modelName}）で処理中…`);
+                                        }
+                                        continue;
+                                    }
+                                    break;
+                                }
+
+                                // 2 & 3. 500番台のエラー（混雑）は10秒待って同じモデルに1回だけ再送し、失敗したら10分間後回しにして次モデルへ
+                                if (status >= 500 && status <= 599) {
+                                    lastError = new Error(`HTTP ${status}: ${errText}`);
+                                    if (busy5xxRetries < 1) {
+                                        busy5xxRetries++;
+                                        await waitWithCountdown(
+                                            10,
+                                            `サーバー混雑のため（${modelName} / 再送 1/1）`,
+                                            onStatusUpdate
+                                        );
+                                        if (typeof onStatusUpdate === 'function') {
+                                            onStatusUpdate(`（${modelName}）で処理中…`);
+                                        }
+                                        continue;
+                                    }
+                                    modelBusyUntil[modelName] = Date.now() + MODEL_COOLDOWN_MS;
+                                    break;
+                                }
+
+                                lastError = new Error(`HTTP ${status}: ${errText}`);
                                 break;
                             }
-                            if (status === 401 || status === 403 || (status === 400 && /api key/i.test(errText))) {
-                                throw new Error(`APIキーが無効か権限がありません (HTTP ${status}): ${errText}`);
-                            }
 
-                            const isRetryable = status === 503 || status === 429 || status === 500 || status === 502 || status === 504;
-                            const isDailyQuota = status === 429 && /per day|daily|PerDay|limit:\s*0\b/i.test(errText);
-                            if (isDailyQuota) {
-                                lastError = new Error(`Model ${modelName} daily quota reached.`);
+                            // 本文の受信まで含めて5分タイムアウトの対象
+                            const data = await response.json();
+                            const cand = data?.candidates?.[0];
+                            if (!cand) {
+                                lastError = new Error("AIからの応答が空でした。");
+                                if (otherRetries < 2) {
+                                    otherRetries++;
+                                    await waitWithCountdown(5, `応答が空のため（${modelName} / 再送 ${otherRetries}/2）`, onStatusUpdate);
+                                    if (typeof onStatusUpdate === 'function') {
+                                        onStatusUpdate(`（${modelName}）で処理中…`);
+                                    }
+                                    continue;
+                                }
                                 break;
                             }
 
-                            lastError = new Error(`HTTP ${status}: ${errText}`);
-                            if (isRetryable && attempt < retryWaitSecs.length) {
+                            // thinkingパートを除外してテキストを結合
+                            const rawText = ((cand.content && cand.content.parts) || [])
+                                .filter(p => !p.thought)
+                                .map(p => p.text || '')
+                                .join('')
+                                .trim();
+
+                            if (!rawText) {
+                                lastError = new Error("AIからのテキスト出力が空でした。");
+                                if (otherRetries < 2) {
+                                    otherRetries++;
+                                    await waitWithCountdown(5, `応答が空のため（${modelName} / 再送 ${otherRetries}/2）`, onStatusUpdate);
+                                    if (typeof onStatusUpdate === 'function') {
+                                        onStatusUpdate(`（${modelName}）で処理中…`);
+                                    }
+                                    continue;
+                                }
+                                break;
+                            }
+
+                            if (!expectJson) {
+                                return { text: rawText, model: modelName };
+                            }
+
+                            // Structured Outputs（JSON）のパースと MAX_TOKENS サルベージ
+                            const cleaned = stripJsonFence(rawText);
+                            let parsed = null;
+                            let truncated = false;
+                            try {
+                                parsed = JSON.parse(cleaned);
+                            } catch (parseErr) {
+                                if (cand.finishReason === 'MAX_TOKENS') {
+                                    parsed = salvageJson(cleaned);
+                                    truncated = true;
+                                }
+                            }
+
+                            if (parsed && Array.isArray(parsed.paragraphs)) {
+                                const paragraphs = parsed.paragraphs
+                                    .filter(p => p && typeof p.text === 'string' && p.text.trim())
+                                    .map(p => ({
+                                        speaker: String(p.speaker || '').trim() || '話者',
+                                        text: cleanFillers(p.text.trim())
+                                    }))
+                                    .filter(p => p.text.length > 0);
+                                return {
+                                    data: {
+                                        speaker_notes: String(parsed.speaker_notes || ''),
+                                        paragraphs
+                                    },
+                                    model: modelName,
+                                    truncated
+                                };
+                            }
+
+                            lastError = new Error("AIのJSON応答形式が不正でした。");
+                            if (otherRetries < 2) {
+                                otherRetries++;
+                                await waitWithCountdown(5, `応答形式エラーのため（${modelName} / 再送 ${otherRetries}/2）`, onStatusUpdate);
+                                if (typeof onStatusUpdate === 'function') {
+                                    onStatusUpdate(`（${modelName}）で処理中…`);
+                                }
+                                continue;
+                            }
+                            break;
+                        } catch (err) {
+                            lastError = err;
+                            if (/APIキーが無効|音声が大きすぎます/.test(err.message)) throw err;
+                            // 1. fetchの5分タイムアウト時は再送せず、10分間後回しにして次のモデルへ切り替える
+                            if (err && err.name === 'AbortError') {
+                                lastError = new Error(`応答が5分を超えたためタイムアウトしました（${modelName}）`);
+                                modelBusyUntil[modelName] = Date.now() + MODEL_COOLDOWN_MS;
+                                break;
+                            }
+                            if (otherRetries < 2) {
+                                otherRetries++;
                                 await waitWithCountdown(
-                                    retryWaitSecs[attempt],
-                                    `サーバー混雑のため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`,
+                                    10,
+                                    `通信エラーのため（${modelName} / 再送 ${otherRetries}/2）`,
                                     onStatusUpdate
                                 );
-                                continue;
-                            }
-                            break; // リトライ上限 → 次の代替モデルへ
-                        }
-
-                        const data = await response.json();
-                        const cand = data?.candidates?.[0];
-                        if (!cand) {
-                            lastError = new Error("AIからの応答が空でした。");
-                            if (attempt < retryWaitSecs.length) {
-                                await waitWithCountdown(retryWaitSecs[attempt], `応答が空のため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`, onStatusUpdate);
+                                if (typeof onStatusUpdate === 'function') {
+                                    onStatusUpdate(`（${modelName}）で処理中…`);
+                                }
                                 continue;
                             }
                             break;
+                        } finally {
+                            clearTimeout(timeoutId);
                         }
-
-                        // thinkingパートを除外してテキストを結合
-                        const rawText = ((cand.content && cand.content.parts) || [])
-                            .filter(p => !p.thought)
-                            .map(p => p.text || '')
-                            .join('')
-                            .trim();
-
-                        if (!rawText) {
-                            lastError = new Error("AIからのテキスト出力が空でした。");
-                            if (attempt < retryWaitSecs.length) {
-                                await waitWithCountdown(retryWaitSecs[attempt], `応答が空のため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`, onStatusUpdate);
-                                continue;
-                            }
-                            break;
-                        }
-
-                        if (!expectJson) {
-                            return { text: rawText, model: modelName };
-                        }
-
-                        // Structured Outputs（JSON）のパースと MAX_TOKENS サルベージ
-                        const cleaned = stripJsonFence(rawText);
-                        let parsed = null;
-                        let truncated = false;
-                        try {
-                            parsed = JSON.parse(cleaned);
-                        } catch (parseErr) {
-                            if (cand.finishReason === 'MAX_TOKENS') {
-                                parsed = salvageJson(cleaned);
-                                truncated = true;
-                            }
-                        }
-
-                        if (parsed && Array.isArray(parsed.paragraphs)) {
-                            const paragraphs = parsed.paragraphs
-                                .filter(p => p && typeof p.text === 'string' && p.text.trim())
-                                .map(p => ({
-                                    speaker: String(p.speaker || '').trim() || '話者',
-                                    text: cleanFillers(p.text.trim())
-                                }))
-                                .filter(p => p.text.length > 0);
-                            return {
-                                data: {
-                                    speaker_notes: String(parsed.speaker_notes || ''),
-                                    paragraphs
-                                },
-                                model: modelName,
-                                truncated
-                            };
-                        }
-
-                        lastError = new Error("AIのJSON応答形式が不正でした。");
-                        if (attempt < retryWaitSecs.length) {
-                            await waitWithCountdown(retryWaitSecs[attempt], `応答形式エラーのため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`, onStatusUpdate);
-                            continue;
-                        }
-                        break;
-                    } catch (err) {
-                        lastError = err;
-                        if (/APIキーが無効|音声が大きすぎます/.test(err.message)) throw err;
-                        if (attempt < retryWaitSecs.length) {
-                            await waitWithCountdown(
-                                retryWaitSecs[attempt],
-                                `通信エラーのため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`,
-                                onStatusUpdate
-                            );
-                            continue;
-                        }
-                        break;
                     }
                 }
             }
-            throw lastError || new Error("AIとの通信に失敗しました。しばらく時間を置いて再度お試しください。");
         }
 
         // 既存関数名との互換ラッパー（議事録生成等から利用）
