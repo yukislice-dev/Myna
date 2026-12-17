@@ -1748,6 +1748,210 @@
         });
 
         // ==========================================
+        // 3.5. 音声データのブラウザ内一時保存（IndexedDB）
+        // ==========================================
+        const AUDIO_DB_NAME = 'MynaAudioBackupDB';
+        const AUDIO_STORE_NAME = 'savedAudio';
+
+        function openAudioDB() {
+            return new Promise((resolve, reject) => {
+                const req = indexedDB.open(AUDIO_DB_NAME, 1);
+                req.onupgradeneeded = (e) => {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains(AUDIO_STORE_NAME)) {
+                        db.createObjectStore(AUDIO_STORE_NAME);
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function saveAudioToIndexedDB(blob, fileName) {
+            const db = await openAudioDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
+                const store = tx.objectStore(AUDIO_STORE_NAME);
+                const savedAt = new Date().toLocaleString('ja-JP', {
+                    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
+                });
+                store.put({ blob, fileName, savedAt }, 'latest');
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        }
+
+        async function getAudioFromIndexedDB() {
+            const db = await openAudioDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
+                const store = tx.objectStore(AUDIO_STORE_NAME);
+                const req = store.get('latest');
+                req.onsuccess = () => resolve(req.result || null);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function deleteAudioFromIndexedDB() {
+            const db = await openAudioDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
+                const store = tx.objectStore(AUDIO_STORE_NAME);
+                store.delete('latest');
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        }
+
+        // 履歴アイテムごとの音声データ保存・取得・削除
+        async function saveHistoryAudioToIndexedDB(historyId, blob, fileName) {
+            const db = await openAudioDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
+                const store = tx.objectStore(AUDIO_STORE_NAME);
+                store.put({ blob, fileName }, `history_${historyId}`);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        }
+
+        async function getHistoryAudioFromIndexedDB(historyId) {
+            const db = await openAudioDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
+                const store = tx.objectStore(AUDIO_STORE_NAME);
+                const req = store.get(`history_${historyId}`);
+                req.onsuccess = () => resolve(req.result || null);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function deleteHistoryAudioFromIndexedDB(historyId) {
+            const db = await openAudioDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
+                const store = tx.objectStore(AUDIO_STORE_NAME);
+                store.delete(`history_${historyId}`);
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+            });
+        }
+
+        async function refreshSavedAudioBar() {
+            try {
+                const saved = await getAudioFromIndexedDB();
+                const bar = document.getElementById('saved-audio-restore-bar');
+                const label = document.getElementById('saved-audio-label');
+                if (saved && saved.blob) {
+                    label.textContent = `一時保存済みの音声：${saved.fileName}（${saved.savedAt}保存）`;
+                    bar.classList.remove('hidden');
+                } else {
+                    bar.classList.add('hidden');
+                }
+            } catch (e) {
+                console.warn('IndexedDB check failed:', e);
+            }
+        }
+
+        // 音声データがブラウザの容量整理で自動削除されないよう、永続保存を要求
+        if (navigator.storage && navigator.storage.persist) {
+            navigator.storage.persisted().then((already) => {
+                if (!already) return navigator.storage.persist();
+            }).catch((e) => console.warn('Persistent storage request failed:', e));
+        }
+
+        // 起動時に一時保存音声の有無をチェック
+        refreshSavedAudioBar();
+
+        document.getElementById('btn-restore-saved-audio').addEventListener('click', async () => {
+            try {
+                const saved = await getAudioFromIndexedDB();
+                if (!saved || !saved.blob) {
+                    showToast("一時保存された音声が見つかりませんでした", "error");
+                    return;
+                }
+                setAudioReady(saved.blob, saved.fileName, true);
+                showToast(`自動保存されていた「${saved.fileName}」を復元しました`, "success");
+            } catch (err) {
+                console.error(err);
+                showToast("音声の呼び出しに失敗しました", "error");
+            }
+        });
+
+        document.getElementById('btn-delete-saved-audio').addEventListener('click', async () => {
+            try {
+                await deleteAudioFromIndexedDB();
+                await refreshSavedAudioBar();
+                showToast("一時保存されていた音声を削除しました", "info");
+            } catch (err) {
+                console.error(err);
+            }
+        });
+
+        // ==========================================
+        // 4. 音声の5分自動分割ロジック（Web Audio API -> WAV変換）
+        // ==========================================
+        function audioBufferToWavBlob(audioBuffer, startSample, endSample) {
+            const numChannels = 1; // 音声認識用にモノラル化して軽量・高速化
+            const sampleRate = audioBuffer.sampleRate;
+            const length = endSample - startSample;
+            const buffer = new ArrayBuffer(44 + length * 2);
+            const view = new DataView(buffer);
+
+            const writeString = (offset, string) => {
+                for (let i = 0; i < string.length; i++) {
+                    view.setUint8(offset + i, string.charCodeAt(i));
+                }
+            };
+
+            writeString(0, 'RIFF');
+            view.setUint32(4, 36 + length * 2, true);
+            writeString(8, 'WAVE');
+            writeString(12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true);
+            view.setUint16(22, numChannels, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * numChannels * 2, true);
+            view.setUint16(32, numChannels * 2, true);
+            view.setUint16(34, 16, true);
+            writeString(36, 'data');
+            view.setUint32(40, length * 2, true);
+
+            // 全チャンネルをミックスして16bit PCMへ書き込み
+            const channels = [];
+            for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+                channels.push(audioBuffer.getChannelData(c));
+            }
+
+            let offset = 44;
+            for (let i = startSample; i < endSample; i++) {
+                let sample = 0;
+                for (let c = 0; c < channels.length; c++) {
+                    sample += channels[c][i];
+                }
+                sample /= channels.length;
+                sample = Math.max(-1, Math.min(1, sample));
+                view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7FFF, true);
+                offset += 2;
+            }
+
+            return new Blob([buffer], { type: 'audio/wav' });
+        }
+
+        function blobToBase64(blob) {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onloadend = () => {
+                    const base64String = reader.result.split(',')[1];
+                    resolve(base64String);
+                };
+                reader.onerror = reject;
+                reader.readAsDataURL(blob);
+            });
+        }
+
+        // ==========================================
         // 5. Gemini API 通信（最新モデル動的取得・カウントダウン自動リトライ・多段階フォールバック）
         // ==========================================
         // Structured Outputs用 JSONスキーマ（Parrotエンジン移植）
