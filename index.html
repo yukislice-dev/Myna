@@ -563,7 +563,7 @@
                     <div id="progress-bar" class="bg-gradient-to-r from-amber-400 to-orange-500 h-2 rounded-full transition-all duration-500" style="width: 0%"></div>
                 </div>
                 <p id="progress-detail" class="text-xs theme-text-secondary mt-2">
-                    5分ごとに自動分割し、要約なし・フィラー除去・話者分類＋AI話者ラベル自動校正で丁寧に文字起こしを行います。
+                    15分ごと（20秒重複）に自動分割し、JSON構造化出力・話者メモ引き継ぎ・フィラー除去で高精度に文字起こしを行います。
                 </p>
             </div>
 
@@ -740,124 +740,102 @@
         lucide.createIcons();
 
         // ==========================================
-        // PWA（スマホのホーム画面追加・全画面アプリ化）動的セットアップ
+        // 5. Gemini API 通信（自動リトライ＆多段階モデルフォールバック強化版）
         // ==========================================
-        (function setupPWA() {
-            try {
-                // 候補A（まるっこちび九官鳥）アイコン（512x512）をCanvasで描画してPNG DataURL化（iOS Safari対応）
-                const iconCanvas = document.createElement('canvas');
-                iconCanvas.width = 512;
-                iconCanvas.height = 512;
-                const ctx = iconCanvas.getContext('2d');
+        const RETRYABLE_HTTP_STATUSES = [429, 500, 502, 503, 504];
 
-                // 背景グラデーション
-                const grad = ctx.createLinearGradient(0, 0, 512, 512);
-                grad.addColorStop(0, '#0F172A');
-                grad.addColorStop(1, '#1E1B4B');
-                ctx.fillStyle = grad;
-                ctx.fillRect(0, 0, 512, 512);
+        function notifyApiRetryStatus(message) {
+            const detailEl = document.getElementById('progress-detail');
+            if (detailEl && (isTranscribing || isRecheckingSpeakers)) {
+                detailEl.textContent = message;
+            }
+            const minutesBadge = document.getElementById('minutes-status-badge');
+            if (minutesBadge && isGeneratingMinutes) {
+                minutesBadge.textContent = message;
+            }
+        }
 
-                // 候補A：まるっこちび九官鳥の描画
-                ctx.save();
-                ctx.translate(48, 48);
-                ctx.scale(6.5, 6.5);
+        async function waitWithCountdown(ms, modelName, retryNum, maxRetries) {
+            const totalSeconds = Math.ceil(ms / 1000);
+            for (let sec = totalSeconds; sec > 0; sec--) {
+                notifyApiRetryStatus(`サーバー混雑のため ${sec}秒後に自動再試行します（${modelName} / リトライ ${retryNum}/${maxRetries}）…`);
+                await new Promise(r => setTimeout(r, 1000));
+            }
+        }
 
-                // 体
-                ctx.fillStyle = '#1E293B';
-                ctx.strokeStyle = '#F8FAFC';
-                ctx.lineWidth = 2.4;
-                ctx.lineJoin = 'round';
-                ctx.beginPath();
-                ctx.moveTo(16, 44);
-                ctx.bezierCurveTo(16, 28, 24, 16, 36, 16);
-                ctx.bezierCurveTo(44, 16, 49, 22, 49, 31);
-                ctx.bezierCurveTo(49, 41, 41, 48, 28, 48);
-                ctx.lineTo(14, 48);
-                ctx.closePath();
-                ctx.fill();
-                ctx.stroke();
+        async function callGeminiWithRetry(payload) {
+            const userApiKey = getSavedApiKey();
+            const isPreviewEnv = window.location.protocol === 'blob:' || window.location.hostname.includes('scf.usercontent.goog') || window.location.hostname === 'localhost';
 
-                // 白い翼の模様
-                ctx.fillStyle = '#F8FAFC';
-                ctx.beginPath();
-                ctx.moveTo(24, 35);
-                ctx.quadraticCurveTo(29, 33, 34, 34);
-                ctx.quadraticCurveTo(36, 35.5, 36, 37);
-                ctx.quadraticCurveTo(33, 39, 27, 39);
-                ctx.quadraticCurveTo(25, 37, 24, 35);
-                ctx.fill();
+            if (!userApiKey && !isPreviewEnv) {
+                apiModal.classList.remove('hidden');
+                throw new Error("APIキーが未設定です。右上の「APIキー設定」からキーを入力してください。");
+            }
 
-                // くちばし
-                ctx.fillStyle = '#F59E0B';
-                ctx.strokeStyle = '#FBBF24';
-                ctx.lineWidth = 1.2;
-                ctx.beginPath();
-                ctx.moveTo(48, 24);
-                ctx.lineTo(57, 26.5);
-                ctx.lineTo(48, 30);
-                ctx.closePath();
-                ctx.fill();
-                ctx.stroke();
+            // 優先モデルリスト（混雑時や利用不可時は自動で次のモデルへフォールバック）
+            const modelsToTry = userApiKey
+                ? ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash-lite']
+                : ['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash-lite'];
 
-                // 黄色い肉垂
-                ctx.strokeStyle = '#F59E0B';
-                ctx.lineWidth = 2.8;
-                ctx.lineCap = 'round';
-                ctx.beginPath();
-                ctx.moveTo(37, 21.5);
-                ctx.quadraticCurveTo(39, 20.5, 41, 23.5);
-                ctx.stroke();
+            const retryDelays = [3000, 6000, 12000]; // 3秒 → 6秒 → 12秒（各モデル最大3回リトライ）
+            let lastError = null;
 
-                // パッチリおめめ
-                ctx.fillStyle = '#FFFFFF';
-                ctx.beginPath();
-                ctx.arc(42, 25.5, 3.4, 0, Math.PI * 2);
-                ctx.fill();
-                ctx.fillStyle = '#0F172A';
-                ctx.beginPath();
-                ctx.arc(42.8, 25.5, 1.8, 0, Math.PI * 2);
-                ctx.fill();
-                ctx.fillStyle = '#FFFFFF';
-                ctx.beginPath();
-                ctx.arc(43.5, 24.6, 0.85, 0, Math.PI * 2);
-                ctx.fill();
+            for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+                const modelName = modelsToTry[mIdx];
+                const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${userApiKey}`;
 
-                // ほっぺ
-                ctx.fillStyle = 'rgba(251, 113, 133, 0.85)';
-                ctx.beginPath();
-                ctx.ellipse(41, 30.5, 2.4, 1.4, 0, 0, Math.PI * 2);
-                ctx.fill();
+                if (mIdx > 0) {
+                    notifyApiRetryStatus(`混雑のため代替モデル（${modelName}）へ自動切替して続行中…`);
+                }
 
-                // ちょこんとした足
-                ctx.strokeStyle = '#F59E0B';
-                ctx.lineWidth = 2.2;
-                ctx.beginPath();
-                ctx.moveTo(28, 48); ctx.lineTo(28, 53);
-                ctx.moveTo(25, 53); ctx.lineTo(31, 53);
-                ctx.moveTo(36, 48); ctx.lineTo(36, 53);
-                ctx.moveTo(33, 53); ctx.lineTo(39, 53);
-                ctx.stroke();
+                for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+                    try {
+                        const response = await fetch(apiUrl, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
 
-                ctx.restore();
+                        if (!response.ok) {
+                            const errText = await response.text();
+                            const status = response.status;
 
-                const iconDataUrl = iconCanvas.toDataURL('image/png');
-                const appleIcon = document.getElementById('pwa-apple-icon');
-                if (appleIcon) appleIcon.href = iconDataUrl;
+                            // 503 / 429 / 500 / 502 / 504 は一時的な混雑・障害のため自動リトライ対象
+                            if (RETRYABLE_HTTP_STATUSES.includes(status)) {
+                                lastError = new Error(`HTTP ${status}: ${errText}`);
+                                if (attempt < retryDelays.length) {
+                                    await waitWithCountdown(retryDelays[attempt], modelName, attempt + 1, retryDelays.length);
+                                    continue;
+                                }
+                                // このモデルのリトライ上限に到達 → 次の代替モデルへ
+                                break;
+                            }
 
-                const manifestObj = {
-                    name: 'Myna - 会議・研修 高精度文字起こし',
-                    short_name: 'Myna',
-                    start_url: window.location.href,
-                    display: 'standalone',
-                    background_color: '#0F172A',
-                    theme_color: '#0F172A',
-                    icons: [
-                        {
-                            src: iconDataUrl,
-                            sizes: '512x512',
-                            type: 'image/png',
-                            purpose: 'any maskable'
+                            // 404 / 400 等（モデル非対応・利用不可）は即座に次の代替モデルへ切替
+                            lastError = new Error(`Model ${modelName} error (${status}): ${errText}`);
+                            break;
                         }
+
+                        const data = await response.json();
+                        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+                        if (!text) {
+                            throw new Error("AIからの応答が空でした。");
+                        }
+                        return text.trim();
+                    } catch (err) {
+                        // ネットワークエラー等も自動リトライ対象
+                        lastError = err;
+                        if (attempt < retryDelays.length) {
+                            await waitWithCountdown(retryDelays[attempt], modelName, attempt + 1, retryDelays.length);
+                            continue;
+                        }
+                        // 上限到達 → 次の代替モデルへ
+                        break;
+                    }
+                }
+            }
+            throw lastError || new Error("すべてのAIモデルとの通信に失敗しました。しばらく時間を空けてお試しください。");
+        }
                     ]
                 };
                 const manifestBlob = new Blob([JSON.stringify(manifestObj)], { type: 'application/manifest+json' });
@@ -871,7 +849,24 @@
         // ==========================================
         // 状態管理変数（初期化前に参照されないよう先頭に配置）
         // ==========================================
-        const CHUNK_SECONDS = 5 * 60; // 5分（300秒）ごとに自動分割（話者識別精度向上のため）
+        const CHUNK_SECONDS = 15 * 60; // 15分（900秒）ごとに自動分割（声の文脈を維持）
+        const OVERLAP_SECONDS = 20;    // 2パート目以降の冒頭20秒を重複させて話者を引き継ぎ
+        const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+        // 最新Gemini 3系を優先し、2.5 / 2.0系へ多段階フォールバック
+        const PREFERRED_MODELS = [
+            'gemini-3.8-flash',
+            'gemini-3.7-flash',
+            'gemini-3.6-flash',
+            'gemini-3.5-flash',
+            'gemini-3-flash-preview',
+            'gemini-3.5-flash-lite',
+            'gemini-3.1-flash-lite',
+            'gemini-2.5-flash',
+            'gemini-2.0-flash',
+            'gemini-2.5-flash-lite',
+            'gemini-2.0-flash-lite'
+        ];
+        let availableModelIds = null; // 起動時・APIキー保存時に動的取得した利用可能モデル一覧
 
         let mediaRecorder = null;
         let audioChunks = [];
@@ -886,6 +881,7 @@
         let currentAudioBlob = null;
         let currentAudioName = "";
         let finalTranscriptText = "";
+        let finalTranscriptParagraphs = []; // Structured Outputs由来の段落データ [{speaker, text}]
         let isTranscribing = false;
         let isRecheckingSpeakers = false;
         let cachedMinutesText = "";
@@ -953,6 +949,10 @@
 
         // 初期状態反映
         updateApiStatusBadge();
+        // 起動時にAPIキーが保存済みなら利用可能な最新モデル一覧をバックグラウンド取得
+        if (getSavedApiKey()) {
+            refreshAvailableModels(getSavedApiKey()).catch(() => {});
+        }
 
         document.getElementById('btn-open-api-modal').addEventListener('click', () => {
             apiKeyInput.value = getSavedApiKey();
@@ -978,7 +978,7 @@
         });
 
         // 保存ボタン
-        document.getElementById('btn-save-api-key').addEventListener('click', () => {
+        document.getElementById('btn-save-api-key').addEventListener('click', async () => {
             const val = apiKeyInput.value.trim();
             if (!val) {
                 showToast("APIキーを入力してください。", "error");
@@ -987,12 +987,14 @@
             localStorage.setItem(API_KEY_STORAGE_KEY, val);
             updateApiStatusBadge();
             closeApiModal();
-            showToast("Gemini APIキーをブラウザに保存しました。", "success");
+            showToast("Gemini APIキーをブラウザに保存しました。利用可能なモデルを確認しています...", "success");
+            await refreshAvailableModels(val).catch(() => {});
         });
 
         // 削除ボタン
         document.getElementById('btn-delete-api-key').addEventListener('click', () => {
             localStorage.removeItem(API_KEY_STORAGE_KEY);
+            availableModelIds = null;
             apiKeyInput.value = "";
             updateApiStatusBadge();
             showToast("保存されていたAPIキーを削除しました。", "info");
@@ -1073,6 +1075,7 @@
                     list[idx].dateStr = info.dateStr;
                     list[idx].participants = participants;
                     list[idx].transcript = finalTranscriptText;
+                    list[idx].paragraphs = finalTranscriptParagraphs;
                     list[idx].updatedAt = nowStr;
                     if (currentAudioBlob) {
                         list[idx].hasAudio = true;
@@ -1108,6 +1111,7 @@
                 dateStr: info.dateStr,
                 participants,
                 transcript: finalTranscriptText,
+                paragraphs: finalTranscriptParagraphs,
                 updatedAt: nowStr,
                 hasAudio,
                 audioName
@@ -1200,7 +1204,13 @@
             if (target.date) document.getElementById('meeting-date').value = target.date;
             document.getElementById('meeting-participants').value = target.participants || "";
 
-            finalTranscriptText = normalizeTranscriptSpacing(target.transcript);
+            if (Array.isArray(target.paragraphs) && target.paragraphs.length > 0) {
+                finalTranscriptParagraphs = target.paragraphs;
+                finalTranscriptText = formatParagraphsToDisplayText(finalTranscriptParagraphs);
+            } else {
+                finalTranscriptText = normalizeTranscriptSpacing(target.transcript);
+                finalTranscriptParagraphs = parsePlainTextToParagraphs(finalTranscriptText);
+            }
             cachedMinutesText = "";
             cachedMinutesSource = "";
 
@@ -1301,6 +1311,7 @@
 
             currentHistoryId = null;
             finalTranscriptText = "";
+            finalTranscriptParagraphs = [];
             cachedMinutesText = "";
             cachedMinutesSource = "";
             cachedMinutesStyle = "";
@@ -1323,7 +1334,7 @@
                 'idle',
                 0,
                 '進行状況：待機中（音声を録音または選択してください）',
-                '5分ごとに自動分割し、要約なし・フィラー除去・話者分類＋AI話者ラベル自動校正で丁寧に文字起こしを行います。'
+                '15分ごと（20秒重複）に自動分割し、JSON構造化出力・話者メモ引き継ぎ・フィラー除去で高精度に文字起こしを行います。'
             );
             setOutputActionsEnabled(false);
             setInlineNewSessionVisible(false);
@@ -1630,14 +1641,14 @@
 
             document.getElementById('loaded-audio-name').textContent = fileName;
             const sizeMB = (blob.size / (1024 * 1024)).toFixed(1);
-            document.getElementById('loaded-audio-meta').textContent = `サイズ: ${sizeMB} MB / 5分ごとに自動分割して処理します`;
+            document.getElementById('loaded-audio-meta').textContent = `サイズ: ${sizeMB} MB / 15分ごと（20秒重複）に自動分割して処理します`;
 
             player.onloadedmetadata = () => {
                 if (isFinite(player.duration)) {
                     const durStr = formatSeconds(Math.floor(player.duration));
                     const chunksEst = Math.max(1, Math.ceil(player.duration / CHUNK_SECONDS));
                     document.getElementById('loaded-audio-meta').textContent =
-                        `長さ: ${durStr}（5分ごと・約${chunksEst}パートに自動分割して処理）`;
+                        `長さ: ${durStr}（15分ごと・約${chunksEst}パートに自動分割して処理）`;
                 }
             };
 
@@ -1715,206 +1726,88 @@
         });
 
         // ==========================================
-        // 3.5. 音声データのブラウザ内一時保存（IndexedDB）
+        // 5. Gemini API 通信（最新モデル動的取得・カウントダウン自動リトライ・多段階フォールバック）
         // ==========================================
-        const AUDIO_DB_NAME = 'MynaAudioBackupDB';
-        const AUDIO_STORE_NAME = 'savedAudio';
-
-        function openAudioDB() {
-            return new Promise((resolve, reject) => {
-                const req = indexedDB.open(AUDIO_DB_NAME, 1);
-                req.onupgradeneeded = (e) => {
-                    const db = e.target.result;
-                    if (!db.objectStoreNames.contains(AUDIO_STORE_NAME)) {
-                        db.createObjectStore(AUDIO_STORE_NAME);
+        // Structured Outputs用 JSONスキーマ（Parrotエンジン移植）
+        const TRANSCRIPT_SCHEMA = {
+            type: 'OBJECT',
+            properties: {
+                speaker_notes: { type: 'STRING' },
+                paragraphs: {
+                    type: 'ARRAY',
+                    items: {
+                        type: 'OBJECT',
+                        properties: {
+                            speaker: { type: 'STRING' },
+                            text: { type: 'STRING' }
+                        },
+                        required: ['speaker', 'text'],
+                        propertyOrdering: ['speaker', 'text']
                     }
-                };
-                req.onsuccess = () => resolve(req.result);
-                req.onerror = () => reject(req.error);
-            });
-        }
+                }
+            },
+            required: ['speaker_notes', 'paragraphs'],
+            propertyOrdering: ['speaker_notes', 'paragraphs']
+        };
 
-        async function saveAudioToIndexedDB(blob, fileName) {
-            const db = await openAudioDB();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-                const store = tx.objectStore(AUDIO_STORE_NAME);
-                const savedAt = new Date().toLocaleString('ja-JP', {
-                    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'
+        // APIキーから利用可能なモデル一覧を動的取得
+        async function refreshAvailableModels(apiKey) {
+            if (!apiKey) return null;
+            try {
+                const res = await fetch(`${GEMINI_API_BASE}/models?pageSize=1000`, {
+                    headers: { 'x-goog-api-key': apiKey }
                 });
-                store.put({ blob, fileName, savedAt }, 'latest');
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-            });
-        }
-
-        async function getAudioFromIndexedDB() {
-            const db = await openAudioDB();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
-                const store = tx.objectStore(AUDIO_STORE_NAME);
-                const req = store.get('latest');
-                req.onsuccess = () => resolve(req.result || null);
-                req.onerror = () => reject(req.error);
-            });
-        }
-
-        async function deleteAudioFromIndexedDB() {
-            const db = await openAudioDB();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-                const store = tx.objectStore(AUDIO_STORE_NAME);
-                store.delete('latest');
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-            });
-        }
-
-        // 履歴アイテムごとの音声データ保存・取得・削除
-        async function saveHistoryAudioToIndexedDB(historyId, blob, fileName) {
-            const db = await openAudioDB();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-                const store = tx.objectStore(AUDIO_STORE_NAME);
-                store.put({ blob, fileName }, `history_${historyId}`);
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-            });
-        }
-
-        async function getHistoryAudioFromIndexedDB(historyId) {
-            const db = await openAudioDB();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(AUDIO_STORE_NAME, 'readonly');
-                const store = tx.objectStore(AUDIO_STORE_NAME);
-                const req = store.get(`history_${historyId}`);
-                req.onsuccess = () => resolve(req.result || null);
-                req.onerror = () => reject(req.error);
-            });
-        }
-
-        async function deleteHistoryAudioFromIndexedDB(historyId) {
-            const db = await openAudioDB();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(AUDIO_STORE_NAME, 'readwrite');
-                const store = tx.objectStore(AUDIO_STORE_NAME);
-                store.delete(`history_${historyId}`);
-                tx.oncomplete = () => resolve();
-                tx.onerror = () => reject(tx.error);
-            });
-        }
-
-        async function refreshSavedAudioBar() {
-            try {
-                const saved = await getAudioFromIndexedDB();
-                const bar = document.getElementById('saved-audio-restore-bar');
-                const label = document.getElementById('saved-audio-label');
-                if (saved && saved.blob) {
-                    label.textContent = `一時保存済みの音声：${saved.fileName}（${saved.savedAt}保存）`;
-                    bar.classList.remove('hidden');
-                } else {
-                    bar.classList.add('hidden');
+                if (!res.ok) return null;
+                const data = await res.json();
+                const ids = (data.models || [])
+                    .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+                    .map(m => m.name.replace(/^models\//, ''))
+                    .filter(id => /^gemini-/.test(id) && !/(image|tts|embed|live|transcribe|omni|native-audio|computer-use|robotics|learnlm|aqa|veo|imagen|lyria|exp-)/i.test(id));
+                if (ids.length > 0) {
+                    availableModelIds = ids;
                 }
+                return availableModelIds;
             } catch (e) {
-                console.warn('IndexedDB check failed:', e);
+                console.warn('Model list fetch skipped:', e);
+                return null;
             }
         }
 
-        // 起動時に一時保存音声の有無をチェック
-        refreshSavedAudioBar();
-
-        document.getElementById('btn-restore-saved-audio').addEventListener('click', async () => {
-            try {
-                const saved = await getAudioFromIndexedDB();
-                if (!saved || !saved.blob) {
-                    showToast("一時保存された音声が見つかりませんでした", "error");
-                    return;
-                }
-                setAudioReady(saved.blob, saved.fileName, true);
-                showToast(`自動保存されていた「${saved.fileName}」を復元しました`, "success");
-            } catch (err) {
-                console.error(err);
-                showToast("音声の呼び出しに失敗しました", "error");
+        function getOrderedModelsToTry() {
+            if (availableModelIds && availableModelIds.length > 0) {
+                const matched = PREFERRED_MODELS.filter(id => availableModelIds.includes(id));
+                if (matched.length > 0) return matched;
             }
-        });
-
-        document.getElementById('btn-delete-saved-audio').addEventListener('click', async () => {
-            try {
-                await deleteAudioFromIndexedDB();
-                await refreshSavedAudioBar();
-                showToast("一時保存されていた音声を削除しました", "info");
-            } catch (err) {
-                console.error(err);
-            }
-        });
-
-        // ==========================================
-        // 4. 音声の5分自動分割ロジック（Web Audio API -> WAV変換）
-        // ==========================================
-        function audioBufferToWavBlob(audioBuffer, startSample, endSample) {
-            const numChannels = 1; // 音声認識用にモノラル化して軽量・高速化
-            const sampleRate = audioBuffer.sampleRate;
-            const length = endSample - startSample;
-            const buffer = new ArrayBuffer(44 + length * 2);
-            const view = new DataView(buffer);
-
-            const writeString = (offset, string) => {
-                for (let i = 0; i < string.length; i++) {
-                    view.setUint8(offset + i, string.charCodeAt(i));
-                }
-            };
-
-            writeString(0, 'RIFF');
-            view.setUint32(4, 36 + length * 2, true);
-            writeString(8, 'WAVE');
-            writeString(12, 'fmt ');
-            view.setUint32(16, 16, true);
-            view.setUint16(20, 1, true);
-            view.setUint16(22, numChannels, true);
-            view.setUint32(24, sampleRate, true);
-            view.setUint32(28, sampleRate * numChannels * 2, true);
-            view.setUint16(32, numChannels * 2, true);
-            view.setUint16(34, 16, true);
-            writeString(36, 'data');
-            view.setUint32(40, length * 2, true);
-
-            // 全チャンネルをミックスして16bit PCMへ書き込み
-            const channels = [];
-            for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
-                channels.push(audioBuffer.getChannelData(c));
-            }
-
-            let offset = 44;
-            for (let i = startSample; i < endSample; i++) {
-                let sample = 0;
-                for (let c = 0; c < channels.length; c++) {
-                    sample += channels[c][i];
-                }
-                sample /= channels.length;
-                sample = Math.max(-1, Math.min(1, sample));
-                view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7FFF, true);
-                offset += 2;
-            }
-
-            return new Blob([buffer], { type: 'audio/wav' });
+            return PREFERRED_MODELS.slice();
         }
 
-        function blobToBase64(blob) {
-            return new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onloadend = () => {
-                    const base64String = reader.result.split(',')[1];
-                    resolve(base64String);
-                };
-                reader.onerror = reject;
-                reader.readAsDataURL(blob);
-            });
+        function stripJsonFence(t) {
+            return String(t || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
         }
 
-        // ==========================================
-        // 5. Gemini API 通信（自動モデルフォールバック＆指数バックオフ付）
-        // ==========================================
-        async function fetchGeminiWithFallback(payload) {
+        // MAX_TOKENS等でJSON出力が途中終了した場合のサルベージ復元（Parrot移植）
+        function salvageJson(t) {
+            for (let j = t.lastIndexOf('}'); j > 0; j = t.lastIndexOf('}', j - 1)) {
+                try {
+                    return JSON.parse(t.slice(0, j + 1) + ']}');
+                } catch (e) {}
+            }
+            return null;
+        }
+
+        // カウントダウン表示付き待機
+        async function waitWithCountdown(totalSec, statusPrefix, onStatusUpdate) {
+            for (let rem = totalSec; rem > 0; rem--) {
+                if (typeof onStatusUpdate === 'function') {
+                    onStatusUpdate(`${statusPrefix} ${rem}秒後に自動再試行します…`);
+                }
+                await new Promise(r => setTimeout(r, 1000));
+            }
+        }
+
+        // 汎用 Gemini API 呼び出し（x-goog-api-keyヘッダー、自動リトライ3s/6s/12s、多段階モデル切替）
+        async function callGeminiWithRetry(basePayload, options = {}) {
+            const { expectJson = false, onStatusUpdate = null } = options;
             const userApiKey = getSavedApiKey();
             const isPreviewEnv = window.location.protocol === 'blob:' || window.location.hostname.includes('scf.usercontent.goog') || window.location.hostname === 'localhost';
 
@@ -1923,53 +1816,235 @@
                 throw new Error("APIキーが未設定です。右上の「APIキー設定」からキーを入力してください。");
             }
 
-            const modelsToTry = userApiKey
-                ? ['gemini-2.5-flash', 'gemini-3-flash-preview']
-                : ['gemini-3-flash-preview', 'gemini-2.5-flash'];
+            if (userApiKey && !availableModelIds) {
+                await refreshAvailableModels(userApiKey).catch(() => {});
+            }
 
+            const modelsToTry = getOrderedModelsToTry();
+            const retryWaitSecs = [3, 6, 12];
             let lastError = null;
 
-            for (const modelName of modelsToTry) {
-                const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${userApiKey}`;
-                const delays = [1000, 2000, 4000];
+            for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+                const modelName = modelsToTry[mIdx];
+                if (mIdx > 0 && typeof onStatusUpdate === 'function') {
+                    onStatusUpdate(`混雑・制限のため代替モデル（${modelName}）へ自動切替して続行中…`);
+                }
 
-                for (let attempt = 0; attempt <= delays.length; attempt++) {
+                // モデル世代に応じた generationConfig 調整（Gemini 1.x/2.x のみ temperature: 0.2、3系はデフォルト）
+                const payload = JSON.parse(JSON.stringify(basePayload));
+                payload.generationConfig = payload.generationConfig || {};
+                if (/^gemini-(1|2)\./.test(modelName)) {
+                    if (payload.generationConfig.temperature === undefined) {
+                        payload.generationConfig.temperature = 0.2;
+                    }
+                } else {
+                    delete payload.generationConfig.temperature;
+                }
+
+                const apiUrl = `${GEMINI_API_BASE}/models/${encodeURIComponent(modelName)}:generateContent`;
+                const headers = { 'Content-Type': 'application/json' };
+                if (userApiKey) headers['x-goog-api-key'] = userApiKey;
+
+                for (let attempt = 0; attempt <= retryWaitSecs.length; attempt++) {
                     try {
                         const response = await fetch(apiUrl, {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers,
                             body: JSON.stringify(payload)
                         });
 
                         if (!response.ok) {
                             const errText = await response.text();
-                            if (response.status === 404 || response.status === 400) {
-                                lastError = new Error(`Model ${modelName} error (${response.status}): ${errText}`);
+                            const status = response.status;
+
+                            // 404（モデル非存在）や 400（APIキー不正以外）/ 1日上限は即座に次モデルへ
+                            if (status === 404 || (status === 400 && !/api key/i.test(errText))) {
+                                lastError = new Error(`Model ${modelName} unavailable (${status}): ${errText}`);
                                 break;
                             }
-                            throw new Error(`HTTP ${response.status}: ${errText}`);
+                            if (status === 401 || status === 403 || (status === 400 && /api key/i.test(errText))) {
+                                throw new Error(`APIキーが無効か権限がありません (HTTP ${status}): ${errText}`);
+                            }
+
+                            const isRetryable = status === 503 || status === 429 || status === 500 || status === 502 || status === 504;
+                            const isDailyQuota = status === 429 && /per day|daily|PerDay|limit:\s*0\b/i.test(errText);
+                            if (isDailyQuota) {
+                                lastError = new Error(`Model ${modelName} daily quota reached.`);
+                                break;
+                            }
+
+                            lastError = new Error(`HTTP ${status}: ${errText}`);
+                            if (isRetryable && attempt < retryWaitSecs.length) {
+                                await waitWithCountdown(
+                                    retryWaitSecs[attempt],
+                                    `サーバー混雑のため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`,
+                                    onStatusUpdate
+                                );
+                                continue;
+                            }
+                            break; // リトライ上限 → 次の代替モデルへ
                         }
 
                         const data = await response.json();
-                        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-                        if (!text) {
-                            throw new Error("AIからの応答が空でした。");
+                        const cand = data?.candidates?.[0];
+                        if (!cand) {
+                            lastError = new Error("AIからの応答が空でした。");
+                            if (attempt < retryWaitSecs.length) {
+                                await waitWithCountdown(retryWaitSecs[attempt], `応答が空のため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`, onStatusUpdate);
+                                continue;
+                            }
+                            break;
                         }
-                        return text.trim();
+
+                        // thinkingパートを除外してテキストを結合
+                        const rawText = ((cand.content && cand.content.parts) || [])
+                            .filter(p => !p.thought)
+                            .map(p => p.text || '')
+                            .join('')
+                            .trim();
+
+                        if (!rawText) {
+                            lastError = new Error("AIからのテキスト出力が空でした。");
+                            if (attempt < retryWaitSecs.length) {
+                                await waitWithCountdown(retryWaitSecs[attempt], `応答が空のため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`, onStatusUpdate);
+                                continue;
+                            }
+                            break;
+                        }
+
+                        if (!expectJson) {
+                            return { text: rawText, model: modelName };
+                        }
+
+                        // Structured Outputs（JSON）のパースと MAX_TOKENS サルベージ
+                        const cleaned = stripJsonFence(rawText);
+                        let parsed = null;
+                        let truncated = false;
+                        try {
+                            parsed = JSON.parse(cleaned);
+                        } catch (parseErr) {
+                            if (cand.finishReason === 'MAX_TOKENS') {
+                                parsed = salvageJson(cleaned);
+                                truncated = true;
+                            }
+                        }
+
+                        if (parsed && Array.isArray(parsed.paragraphs)) {
+                            const paragraphs = parsed.paragraphs
+                                .filter(p => p && typeof p.text === 'string' && p.text.trim())
+                                .map(p => ({
+                                    speaker: String(p.speaker || '').trim() || '話者',
+                                    text: cleanFillers(p.text.trim())
+                                }))
+                                .filter(p => p.text.length > 0);
+                            return {
+                                data: {
+                                    speaker_notes: String(parsed.speaker_notes || ''),
+                                    paragraphs
+                                },
+                                model: modelName,
+                                truncated
+                            };
+                        }
+
+                        lastError = new Error("AIのJSON応答形式が不正でした。");
+                        if (attempt < retryWaitSecs.length) {
+                            await waitWithCountdown(retryWaitSecs[attempt], `応答形式エラーのため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`, onStatusUpdate);
+                            continue;
+                        }
+                        break;
                     } catch (err) {
                         lastError = err;
-                        if (attempt < delays.length) {
-                            await new Promise(r => setTimeout(r, delays[attempt]));
+                        if (/APIキーが無効/.test(err.message)) throw err;
+                        if (attempt < retryWaitSecs.length) {
+                            await waitWithCountdown(
+                                retryWaitSecs[attempt],
+                                `通信エラーのため（${modelName} / リトライ ${attempt + 1}/${retryWaitSecs.length}）`,
+                                onStatusUpdate
+                            );
+                            continue;
                         }
+                        break;
                     }
                 }
             }
-            throw lastError || new Error("AIとの通信に失敗しました。");
+            throw lastError || new Error("AIとの通信に失敗しました。しばらく時間を置いて再度お試しください。");
+        }
+
+        // 既存関数名との互換ラッパー（議事録生成等から利用）
+        async function fetchGeminiWithFallback(payload, onStatusUpdate = null) {
+            const res = await callGeminiWithRetry(payload, { expectJson: false, onStatusUpdate });
+            return res.text;
         }
 
         // ==========================================
-        // 6. 5分ごと自動分割＆連続文字起こし ＋ 話者ラベル自動校正パス
+        // 6. フィラー後処理・表示整形・15分(+20秒重複)自動分割文字起こし
         // ==========================================
+        // アプリ側フィラー除去（Parrot移植：AIが消し残したフィラーを取り除く）
+        const FILLER_BOUNDARY = '(^|[、，,。．！？!?\\s「『（(])';
+        const FILLER_REGEXES = [
+            new RegExp(FILLER_BOUNDARY + '(?:えーっと|えーと|えっと|ええと|えーー*っと|あのー+|そのー+|うーん+|うーむ|んーー*)[、，,]?\\s*', 'g'),
+            new RegExp(FILLER_BOUNDARY + '(?:えー+|ええ|あの|その|まあ|まー+|あー+|うー+)[、，,]\\s*', 'g'),
+            /(^|[\s,.、。!?])(?:um+|uh+|uhm|erm|er)(?=[\s,.、。!?]|$)[,、]?\s*/gi
+        ];
+
+        function cleanFillers(t) {
+            let s = String(t || '');
+            if (/^(?:えー+|ええと|えっと|えーと|あのー*|そのー*|うーん+|んー+|まあ|um+|uh+)[。、．.]?$/i.test(s.trim())) return '';
+            for (let i = 0; i < 3; i++) {
+                const before = s;
+                FILLER_REGEXES.forEach(re => { s = s.replace(re, '$1'); });
+                if (s === before) break;
+            }
+            return s
+                .replace(/[、，,]{2,}/g, '、')
+                .replace(/[、，,]([。．！？!?」』）)])/g, '$1')
+                .replace(/([。．！？!?「『（(])[、，,]/g, '$1')
+                .replace(/^[\s、，,。．]+/, '')
+                .replace(/[ \t]{2,}/g, ' ')
+                .replace(/(^|[.!?]\s+)([a-z])/g, (m, a, b) => a + b.toUpperCase())
+                .trim();
+        }
+
+        // 同一話者が連続する段落は先頭のみ「話者名：」を表示し、続く段落はすっきり改行表示
+        function formatParagraphsToDisplayText(paragraphs) {
+            if (!Array.isArray(paragraphs) || paragraphs.length === 0) return "";
+            const lines = [];
+            let prevSpeaker = null;
+            for (const p of paragraphs) {
+                const spk = String(p.speaker || '').trim() || '話者';
+                const txt = String(p.text || '').trim();
+                if (!txt) continue;
+                if (spk !== prevSpeaker) {
+                    lines.push(`${spk}：${txt}`);
+                    prevSpeaker = spk;
+                } else {
+                    lines.push(txt);
+                }
+            }
+            return lines.join('\n');
+        }
+
+        // 過去のテキストのみ履歴から段落配列へ変換（後方互換用）
+        function parsePlainTextToParagraphs(text) {
+            const lines = normalizeTranscriptSpacing(text).split('\n');
+            const out = [];
+            let currentSpeaker = '話者A';
+            for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed) continue;
+                const colonMatch = trimmed.match(/^([^：:\n]{1,25})[：:](.*)$/);
+                if (colonMatch && !colonMatch[1].startsWith('http')) {
+                    currentSpeaker = colonMatch[1].trim();
+                    const body = colonMatch[2].trim();
+                    if (body) out.push({ speaker: currentSpeaker, text: body });
+                } else {
+                    out.push({ speaker: currentSpeaker, text: trimmed });
+                }
+            }
+            return out;
+        }
+
         // 話者交代時の余分な空行を1行詰める正規化関数
         function normalizeTranscriptSpacing(text) {
             if (!text) return "";
@@ -2021,79 +2096,103 @@
             }
         }
 
-        // 1パート（5分）の文字起こし（強化版プロンプト）
-        async function transcribeSingleChunk(wavBlob, partIndex, totalParts, previousSpeakersHint, participantsHint) {
+        // Parrot移植：文字起こし用システムプロンプト
+        const TRANSCRIBE_SYSTEM_PROMPT = `あなたは会議・研修録音の「逐語文字起こし」専門の書記です。音声を、話された言葉どおりに書き起こしてください。
+
+【絶対に守ること】
+1. 要約・省略・言い換え・意訳・補足説明をしない。話された内容はすべて、話された順に書き起こす。長い発言も短くまとめない。
+2. 削除してよいのは次の2つだけ。
+ ・意味を持たないフィラー（間投詞として使われた「えー」「えっと」「あの」「あのー」「まあ」「その」「うーん」「なんか」など）
+ ・すぐに言い直された言葉の断片（例：「こん、今週の」→「今週の」）
+ それ以外の言葉は削除しない。
+ フィラーは1つ残らず削除すること。とくに「えー」「えっと」「あのー」は絶対に書かない。
+3. 「はい」「うん」だけの相づちは、質問への返答など会話の流れに必要なときだけ残す。
+4. 聞き取れない箇所は推測で埋めず「［聞き取り不明］」と書く。
+5. 話された言語のまま書く（英語の発言は英語のまま）。日本語は句読点を適切に付け、漢字かな交じりの読みやすい表記にする。
+6. 音声にない内容（見出し、まとめ、注釈、感想）を加えない。
+
+【話者の分類】
+・声の特徴と発言内容から話者を区別し、同じ人には必ず同じラベルを付ける。
+・参加者名の一覧があり、呼びかけや自己紹介などから誰なのか確実に分かる場合だけ、その名前をラベルにする。推測で名前を当てはめない。
+・名前が分からない場合、進行役がはっきりしていれば「司会者」、それ以外は「話者A」「話者B」「話者C」…とする。
+・前のパートの話者メモがある場合は、同じ人に同じラベルを引き継ぐ。新しく登場した人には、まだ使っていないラベルを付ける。
+
+【段落】
+・paragraphs の1要素が1段落。話者が変わったら必ず新しい要素にする。
+・同じ話者の長い発言は、話題の切れ目、または3〜5文ごとを目安に、同じ speaker の複数の要素に分ける。
+
+【speaker_notes】
+・このパートに登場した各話者について、ラベルと見分けるための特徴（声の印象、役割、主に話した話題）を簡潔に書く。次のパートで同じラベルを付けるために使う。`;
+
+        // 1パート（15分＋20秒オーバーラップ）の文字起こし（JSONスキーマ強制出力）
+        async function transcribeSingleChunk(wavBlob, partIndex, totalParts, startSec, endSec, overlapSec, prevSpeakerNotes, prevLastUtterances, participantsHint, onStatusUpdate) {
             const base64Audio = await blobToBase64(wavBlob);
 
-            const systemInstruction = `あなたは学校現場の会議・研修の音声を一切の脚色なく忠実に記録する専門の文字起こしAIです。
-以下の厳格なルールを必ずすべて守って文字起こしを行ってください。
-
-1. 要約・言い換え・文の整理・補足をしない。聞こえた言葉をそのまま書く。
-2. 聞き取れない、自信がない箇所は推測で埋めず、［聞き取り不能］と書く。音声にない発言、相槌、締めの言葉を絶対に作らない。
-3. 言い淀み、言い直し、繰り返し、「えー」「あー」などの純粋なフィラーのみ省略して良い。
-4. 数え上げ・言い直しも省略しない。「下から1,2,3,4行目」などは短縮せずそのまま書く。
-5. 話者識別と改行の厳格ルール：
-  - 話者が変わるたびに空行（2行改行）を入れず、1行の改行のみで「話者名：発言」の形式で書く（例：話者A：おはようございます）。
-  - **同一話者が続けて話している間は、1文ごとに話者ラベルを繰り返さず、1つのまとまり（1段落）として続けて書くこと。**
-  - **質問・問いかけと、それに対する返答（「そうですね」「そうなんです」「はい」「わかりました」など）は、必ず別人の話者ラベルに切り替えること。同じ話者が自問自答しているように見えないよう声質と文脈を丁寧に判別すること。**
-  - 複数の話者の発言を1つの段落に混ぜないこと。
-  - 参加者リストが事前に与えられている場合や、会話内で「〇〇先生お願いします」のように名前が呼ばれた場合は、その名前・人数と整合するよう話者ラベルを割り当てること。
-6. 会議の内容を判断・評価・補足しない。音声にない情報を書かない。
-7. 録音の最初から最後まで、雑談・終了後の会話も含めて全て書く。途中で省略しない。
-※前置き（「承知いたしました」など）や見出しは一切出力せず、最初の「話者名：発言」から直接出力を開始してください。`;
-
-            let userPrompt = `この音声データ（全${totalParts}パート中のパート${partIndex}）を、ルールに従って正確に文字起こししてください。`;
+            const promptLines = [
+                `これは会議・研修録音のパート${partIndex} / ${totalParts}（録音開始から ${formatSeconds(Math.floor(startSec))}〜${formatSeconds(Math.floor(endSec))} の部分）です。`
+            ];
             if (participantsHint) {
-                userPrompt += `\n【参加者ヒント（事前に登録された参加者）】\n${participantsHint}\n※会話中の呼びかけや声質から判断できる場合は、上記の名前（または「話者A」等の一貫したラベル）で正確に振り分けてください。`;
+                promptLines.push(`\n【参加者名の一覧】（発言しない人も含みます）\n${participantsHint}`);
             }
-            if (previousSpeakersHint) {
-                userPrompt += `\n※前のパートまでに登場した話者ラベル（${previousSpeakersHint}）があれば、声質が同じ人物には同じラベルを引き継いでください。`;
+            if (prevSpeakerNotes) {
+                promptLines.push(`\n【前のパートの話者メモ】\n${prevSpeakerNotes}`);
             }
+            if (prevLastUtterances) {
+                promptLines.push(`\n【前のパートの最後の発言】\n${prevLastUtterances}`);
+            }
+            if (overlapSec > 0) {
+                promptLines.push(`\n※この音声の冒頭約${Math.round(overlapSec)}秒は、前のパートの終わりと重複しています。「前のパートの最後の発言」と同じ部分は書き起こさず、その続きから書き起こしてください。同じ人物には前のパートと同じ話者ラベルを引き継いでください。`);
+            }
+            promptLines.push('\n音声を最後まで、要約せず、省略せずに書き起こしてください。');
 
             const payload = {
                 contents: [
                     {
                         role: "user",
                         parts: [
-                            { text: userPrompt },
                             {
                                 inlineData: {
                                     mimeType: "audio/wav",
                                     data: base64Audio
                                 }
-                            }
+                            },
+                            { text: promptLines.join('\n') }
                         ]
                     }
                 ],
                 systemInstruction: {
-                    parts: [{ text: systemInstruction }]
+                    parts: [{ text: TRANSCRIBE_SYSTEM_PROMPT }]
                 },
                 generationConfig: {
-                    temperature: 0.1
+                    responseMimeType: "application/json",
+                    responseSchema: TRANSCRIPT_SCHEMA
                 }
             };
 
-            return await fetchGeminiWithFallback(payload);
+            return await callGeminiWithRetry(payload, { expectJson: true, onStatusUpdate });
         }
 
-        // 文字起こし完了後の「話者ラベル自動校正パス」（本文は1文字も変えず、話者ラベルの矛盾だけを修正）
-        async function proofreadSpeakerLabels(transcriptText, participantsHint) {
-            const systemInstruction = `あなたは会議・研修の文字起こしテキストの「話者ラベル」だけを校正する専門AIです。
-提供された文字起こしテキストを読み、以下の厳格なルールに従って話者ラベルの誤りだけを修正して全文を出力してください。
+        // 「AIで話者ラベルを再校正」（JSONスキーマ出力で全体から改行位置と話者ラベルを再整理）
+        async function proofreadSpeakerLabels(paragraphsOrText, participantsHint, onStatusUpdate = null) {
+            const sourceText = Array.isArray(paragraphsOrText)
+                ? paragraphsOrText.map(p => `${p.speaker}：${p.text}`).join('\n')
+                : String(paragraphsOrText || '');
+
+            const systemInstruction = `あなたは会議・研修の文字起こしテキストの「話者ラベル」と「話者交代の境界（改行）」だけを校正する専門AIです。
+提供された文字起こし全文を読み、以下の厳格なルールに従ってJSON（speaker_notes と paragraphs）で出力してください。
 
 【絶対に守るルール】
-1. **発言内容の本文（セリフ部分）は1文字も変更・要約・削除・補足しないこと。** 修正してよいのは行頭の「話者名：」ラベルと、同一話者の連続発言をまとめる／別人の問答を分離する境界のみ。
-2. **質問と回答の矛盾を解消すること：** 質問・問いかけ（「〜ですか？」「〜どうですか？」など）と、それに対する返答（「そうですね」「そうなんです」「いえ、〜」「はい、わかりました」など）が同じ話者ラベルになっている箇所を検出し、必ず別人の話者ラベルへ修正すること。
-3. **名前の呼びかけと整合させること：** 「では〇〇先生お願いします」の直後に話し始めた人物は「〇〇先生」にするなど、会話内の呼びかけと話者ラベルを一致させること。
-4. **参加者リストを活用すること：** 参加者ヒントが与えられている場合、その人数・名前に合うよう矛盾のない話者ラベルへ整えること。
-5. 話者が変わる際は空行を入れず、1行改行のみで「話者名：発言」の形式を維持すること。
-6. 前置きや解説（「修正しました」など）は一切出力せず、校正後の文字起こし全文のみを直接出力すること。`;
+1. **発言内容の本文（セリフ部分の文字）は1文字も変更・要約・削除・補足しないこと。** 修正してよいのは話者ラベル（speaker）と、話者が替わっているのに1つに繋がってしまっている箇所を別の要素に分割することだけ。
+2. **名前の呼びかけと整合させること：** 「では〇〇先生よろしくお願いします」の直後に話し始めた人物は必ず「〇〇」または「〇〇先生」に切り替えるなど、会話内の呼びかけと話者ラベルを一致させること。
+3. **質問と回答の矛盾を解消すること：** 質問・問いかけ（「〜ですか？」「〜限定ですか？」など）と、それに対する返答（「いえ、〜」「そうですね」「そうなんです」「はい」など）が同じ話者になっている箇所を検出し、必ず別人の要素に分けて話者ラベルを切り替えること。
+4. **参加者リストの活用：** 参加者名の一覧が与えられている場合、呼びかけや文脈から確実に分かる場合だけその名前を使い、推測で当てはめないこと。不明な場合は「司会者」「話者A」「話者B」…で一貫させること。
+5. 同じ話者の長い発言は、話題の切れ目や3〜5文ごとに同じ speaker の複数要素に分けてよい。`;
 
-            let userPrompt = `以下の文字起こしテキストについて、発言本文は一切変えずに、会話の文脈から明らかに誤っている話者ラベルだけを校正してください。`;
+            let userPrompt = `以下の文字起こし全文について、発言本文は1文字も変えずに、会話全体の流れ（呼びかけ、質問と回答の切り替わり）から話者ラベルと話者交代の境界だけを正確に校正してください。`;
             if (participantsHint) {
-                userPrompt += `\n\n【参加者ヒント】\n${participantsHint}`;
+                userPrompt += `\n\n【参加者名の一覧】\n${participantsHint}`;
             }
-            userPrompt += `\n\n【文字起こしテキスト】\n${transcriptText}`;
+            userPrompt += `\n\n【文字起こし全文】\n${sourceText}`;
 
             const payload = {
                 contents: [
@@ -2106,12 +2205,13 @@
                     parts: [{ text: systemInstruction }]
                 },
                 generationConfig: {
-                    temperature: 0.1
+                    responseMimeType: "application/json",
+                    responseSchema: TRANSCRIPT_SCHEMA
                 }
             };
 
-            const corrected = await fetchGeminiWithFallback(payload);
-            return normalizeTranscriptSpacing(corrected);
+            const res = await callGeminiWithRetry(payload, { expectJson: true, onStatusUpdate });
+            return res.data.paragraphs;
         }
 
         // 「文字起こしを実行する」ボタン
@@ -2133,6 +2233,7 @@
             setOutputActionsEnabled(false);
 
             finalTranscriptText = "";
+            finalTranscriptParagraphs = [];
             cachedMinutesText = "";
             cachedMinutesSource = "";
             currentHistoryId = null;
@@ -2144,78 +2245,94 @@
             document.getElementById('result-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
 
             try {
-                updateProgressUI('running', 5, '進行状況：音声データを解析・分割しています...', 'ブラウザ内で音声をデコードし、5分ごとのパートに自動分割しています。');
+                updateProgressUI('running', 5, '進行状況：音声データを解析・分割しています...', 'ブラウザ内で音声をデコードし、15分ごと（20秒重複）のパートに自動分割しています。');
 
                 const arrayBuffer = await currentAudioBlob.arrayBuffer();
                 const decodeCtx = new (window.AudioContext || window.webkitAudioContext)();
                 const audioBuffer = await decodeCtx.decodeAudioData(arrayBuffer);
 
                 const totalDuration = audioBuffer.duration;
-                const totalParts = Math.max(1, Math.ceil(totalDuration / CHUNK_SECONDS));
                 const sampleRate = audioBuffer.sampleRate;
                 const participantsHint = getParticipantsInputValue();
 
-                const partTexts = [];
-                let detectedSpeakersSet = new Set();
+                // 15分ごとの区切りを計算（最後の切れ端が2分未満なら前のパートに含める）
+                const bounds = [];
+                for (let s = 0; s < totalDuration; s += CHUNK_SECONDS) {
+                    bounds.push(s);
+                }
+                if (bounds.length > 1 && totalDuration - bounds[bounds.length - 1] < 120) {
+                    bounds.pop();
+                }
+                const totalParts = Math.max(1, bounds.length);
+
+                let allParagraphs = [];
+                let prevSpeakerNotes = "";
+                let prevLastUtterances = "";
+                let lastUsedModel = "";
 
                 for (let i = 0; i < totalParts; i++) {
-                    const startSample = Math.floor(i * CHUNK_SECONDS * sampleRate);
-                    const endSample = Math.min(audioBuffer.length, Math.floor((i + 1) * CHUNK_SECONDS * sampleRate));
+                    const segStartSec = bounds[i];
+                    const segEndSec = i + 1 < totalParts ? bounds[i + 1] : totalDuration;
+                    const actualStartSec = i > 0 ? Math.max(0, segStartSec - OVERLAP_SECONDS) : segStartSec;
+                    const overlapSec = segStartSec - actualStartSec;
 
-                    const basePercent = Math.round(10 + (i / totalParts) * 80);
+                    const startSample = Math.floor(actualStartSec * sampleRate);
+                    const endSample = Math.min(audioBuffer.length, Math.floor(segEndSec * sampleRate));
+
+                    const basePercent = Math.round(10 + (i / totalParts) * 85);
                     updateProgressUI(
                         'running',
                         basePercent,
                         `進行状況：AIが文字起こし中（パート ${i + 1} / ${totalParts}）`,
-                        `5分単位で順番に精密書き起こしを行っています。完了したパートから順次表示されます...`
+                        `15分単位（20秒重複＋話者メモ引き継ぎ）でJSON構造化文字起こしを実行しています…`
                     );
 
                     const wavBlob = audioBufferToWavBlob(audioBuffer, startSample, endSample);
-                    const speakersHint = detectedSpeakersSet.size > 0 ? Array.from(detectedSpeakersSet).join('、') : "";
-                    const chunkResult = await transcribeSingleChunk(wavBlob, i + 1, totalParts, speakersHint, participantsHint);
+                    const chunkRes = await transcribeSingleChunk(
+                        wavBlob,
+                        i + 1,
+                        totalParts,
+                        segStartSec,
+                        segEndSec,
+                        overlapSec,
+                        prevSpeakerNotes,
+                        prevLastUtterances,
+                        participantsHint,
+                        (statusMsg) => {
+                            updateProgressUI('running', basePercent, `進行状況：AIが文字起こし中（パート ${i + 1} / ${totalParts}）`, statusMsg);
+                        }
+                    );
 
-                    partTexts.push(normalizeTranscriptSpacing(chunkResult));
-                    finalTranscriptText = normalizeTranscriptSpacing(partTexts.join('\n'));
+                    lastUsedModel = chunkRes.model || lastUsedModel;
+                    const chunkParagraphs = chunkRes.data.paragraphs || [];
+                    allParagraphs = allParagraphs.concat(chunkParagraphs);
+
+                    // 次パートへ引き継ぐ話者メモと末尾3発言を更新
+                    if (chunkRes.data.speaker_notes) {
+                        prevSpeakerNotes = chunkRes.data.speaker_notes;
+                    }
+                    if (chunkParagraphs.length > 0) {
+                        prevLastUtterances = chunkParagraphs.slice(-3).map(p => `${p.speaker}：${p.text}`).join('\n');
+                    }
+
+                    finalTranscriptParagraphs = allParagraphs;
+                    finalTranscriptText = formatParagraphsToDisplayText(finalTranscriptParagraphs);
                     transcriptOutput.textContent = finalTranscriptText;
-
-                    // 登場した話者ラベルを収集して次パートへ引き継ぎ
-                    extractSpeakersFromText(finalTranscriptText).forEach(s => detectedSpeakersSet.add(s));
                 }
 
                 await decodeCtx.close();
 
-                // 最終ステップ：話者ラベル自動校正パス（95% -> 100%）
-                updateProgressUI(
-                    'running',
-                    95,
-                    '進行状況：AIが話者ラベルを最終校正しています...',
-                    '発言内容はそのままに、質問と回答の切り替わりや名前の呼びかけから話者ラベルの誤りを自動補正しています。'
-                );
-
-                let proofreadApplied = false;
-                try {
-                    const correctedText = await proofreadSpeakerLabels(finalTranscriptText, participantsHint);
-                    // 安全チェック：極端に短くなったり空になった場合は元のテキストを保持
-                    if (correctedText && correctedText.length >= finalTranscriptText.length * 0.7) {
-                        finalTranscriptText = correctedText;
-                        transcriptOutput.textContent = finalTranscriptText;
-                        proofreadApplied = true;
-                    }
-                } catch (proofErr) {
-                    console.warn('Auto speaker proofread skipped due to error:', proofErr);
-                }
-
                 updateProgressUI(
                     'done',
                     100,
-                    `進行状況：文字起こし完了！（全${totalParts}パート処理${proofreadApplied ? '・話者自動校正済' : '済'}）`,
+                    `進行状況：文字起こし完了！（全${totalParts}パート処理済 / ${lastUsedModel || 'Gemini'}）`,
                     '必要に応じて「話者名の一括置換」や「AIで話者ラベルを再校正」を行い、Word・Markdown・AI要約議事録を保存してください。'
                 );
 
-                buildSpeakerReplacer(finalTranscriptText);
+                buildSpeakerReplacer(finalTranscriptParagraphs);
                 setOutputActionsEnabled(true);
                 await upsertCurrentTranscriptToHistory();
-                showToast("文字起こしと話者ラベル校正が完了し、音声と一緒に履歴へ自動保存しました！", "success");
+                showToast("高精度文字起こしが完了し、音声と一緒に履歴へ自動保存しました！", "success");
 
             } catch (err) {
                 console.error("Transcription failed:", err);
@@ -2233,7 +2350,7 @@
             }
         });
 
-        // 手動「AIで話者ラベルを再校正」ボタン（履歴復元後や参加者名追記後にも利用可能）
+        // 手動「AIで話者ラベルを再校正」ボタン（JSONスキーマ出力で全体を再整理）
         document.getElementById('btn-recheck-speakers').addEventListener('click', async () => {
             if (!finalTranscriptText || isTranscribing || isRecheckingSpeakers) return;
 
@@ -2250,18 +2367,24 @@
             const label = document.getElementById('label-recheck-speakers');
             btn.disabled = true;
             label.textContent = "AIが話者ラベルを再校正中...";
-            showToast("会話の文脈と参加者名をもとに話者ラベルを再校正しています...", "info");
+            showToast("全文の文脈と参加者名をもとに、話者ラベルと改行境界を再校正しています...", "info");
 
             try {
                 const participantsHint = getParticipantsInputValue();
-                const correctedText = await proofreadSpeakerLabels(finalTranscriptText, participantsHint);
+                const sourceData = finalTranscriptParagraphs.length > 0 ? finalTranscriptParagraphs : finalTranscriptText;
+                const correctedParagraphs = await proofreadSpeakerLabels(sourceData, participantsHint, (statusMsg) => {
+                    updateProgressUI('running', 95, '進行状況：話者ラベルを再校正中...', statusMsg);
+                });
 
+                const correctedText = formatParagraphsToDisplayText(correctedParagraphs);
                 if (correctedText && correctedText.length >= finalTranscriptText.length * 0.7) {
+                    finalTranscriptParagraphs = correctedParagraphs;
                     finalTranscriptText = correctedText;
                     cachedMinutesText = "";
                     cachedMinutesSource = "";
                     document.getElementById('transcript-output').textContent = finalTranscriptText;
-                    buildSpeakerReplacer(finalTranscriptText);
+                    buildSpeakerReplacer(finalTranscriptParagraphs);
+                    updateProgressUI('done', 100, '進行状況：話者ラベルの再校正が完了しました', '会話全体の流れから話者ラベルと改行位置を整えました。');
                     await upsertCurrentTranscriptToHistory();
                     showToast("話者ラベルの再校正が完了し、履歴を更新しました！", "success");
                 } else {
@@ -2278,14 +2401,20 @@
         });
 
         // ==========================================
-        // 7. 話者名の一括置換（他ボックスの入力中テキスト保持対応）
+        // 7. 話者名の一括置換（構造化段落データ対応・入力中テキスト保持）
         // ==========================================
-        function extractSpeakersFromText(text) {
+        function extractSpeakersFromSource(paragraphsOrText) {
             const speakers = new Set();
-            const lines = text.split('\n');
+            if (Array.isArray(paragraphsOrText) && paragraphsOrText.length > 0) {
+                paragraphsOrText.forEach(p => {
+                    const s = String(p.speaker || '').trim();
+                    if (s) speakers.add(s);
+                });
+                return Array.from(speakers);
+            }
+            const lines = String(paragraphsOrText || '').split('\n');
             for (const line of lines) {
                 const trimmed = line.trim();
-                // 「話者A：発言」または「【話者A】発言」形式にマッチ
                 const colonMatch = trimmed.match(/^([^：:\n]{1,20})[：:]/);
                 if (colonMatch) {
                     const candidate = colonMatch[1].trim();
@@ -2293,18 +2422,14 @@
                         speakers.add(candidate);
                     }
                 }
-                const bracketMatch = trimmed.match(/^【([^】]{1,20})】/);
-                if (bracketMatch) {
-                    speakers.add(bracketMatch[1].trim());
-                }
             }
             return Array.from(speakers);
         }
 
-        function buildSpeakerReplacer(text, preservedDrafts = {}) {
+        function buildSpeakerReplacer(paragraphsOrText, preservedDrafts = {}) {
             const panel = document.getElementById('speaker-replace-panel');
             const listContainer = document.getElementById('speaker-replace-list');
-            const speakers = extractSpeakersFromText(text);
+            const speakers = extractSpeakersFromSource(paragraphsOrText);
 
             if (speakers.length === 0) {
                 panel.classList.add('hidden');
@@ -2347,17 +2472,23 @@
                         }
                     });
 
-                    // 行頭の「話者A：」や「【話者A】」および文中の参照を一括置換
-                    const escapedOld = speaker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    const regexColon = new RegExp(`(^|\\n)${escapedOld}([：:])`, 'g');
-                    const regexBracket = new RegExp(`【${escapedOld}】`, 'g');
-
-                    finalTranscriptText = finalTranscriptText
-                        .replace(regexColon, `$1${newName}$2`)
-                        .replace(regexBracket, `【${newName}】`);
+                    if (finalTranscriptParagraphs.length > 0) {
+                        finalTranscriptParagraphs = finalTranscriptParagraphs.map(p => ({
+                            speaker: p.speaker === speaker ? newName : p.speaker,
+                            text: p.text
+                        }));
+                        finalTranscriptText = formatParagraphsToDisplayText(finalTranscriptParagraphs);
+                    } else {
+                        const escapedOld = speaker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                        const regexColon = new RegExp(`(^|\\n)${escapedOld}([：:])`, 'g');
+                        const regexBracket = new RegExp(`【${escapedOld}】`, 'g');
+                        finalTranscriptText = finalTranscriptText
+                            .replace(regexColon, `$1${newName}$2`)
+                            .replace(regexBracket, `【${newName}】`);
+                    }
 
                     document.getElementById('transcript-output').textContent = finalTranscriptText;
-                    buildSpeakerReplacer(finalTranscriptText, currentDrafts);
+                    buildSpeakerReplacer(finalTranscriptParagraphs.length > 0 ? finalTranscriptParagraphs : finalTranscriptText, currentDrafts);
                     upsertCurrentTranscriptToHistory();
                     showToast(`「${speaker}」を「${newName}」に一括置換しました`, "success");
                 };
@@ -2680,7 +2811,7 @@
                 }
             };
 
-            return await fetchGeminiWithFallback(payload);
+            return await callGeminiWithRetry(payload);
         }
 
         async function getOrGenerateMinutesText() {
